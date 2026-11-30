@@ -11,6 +11,8 @@ from .services.seed import is_demo_seeded, remove_legacy_test_customer, repair_l
 
 
 def ensure_sqlite_schema():
+    if engine.dialect.name != "sqlite":
+        return
     with engine.connect() as conn:
         for table, col, col_type in [
             ("transaction_items", "adjustment_direction", "VARCHAR(8) NULL"),
