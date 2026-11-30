@@ -22,6 +22,7 @@ Orchestrates multi-turn bookkeeping conversations:
 
 from decimal import Decimal
 import json
+import logging
 import re
 from typing import Any
 
@@ -53,6 +54,8 @@ from .accounting import (
     supplier_balance,
     update_transaction,
 )
+
+logger = logging.getLogger(__name__)
 from .groq import groq_service
 
 
@@ -317,6 +320,10 @@ def parse_conversational_intent_fallback(transcript: str, pending_txn: Transacti
             return {"intent": "unknown", "corrected_fields": {}, "reason": "Ambiguous hesitation detected"}
 
     # Check state-specific intents:
+    if state == "awaiting_customer":
+        extracted = fallback_extract_proposal(transcript)
+        if extracted.customer_name:
+            return {"intent": "correct", "corrected_fields": {"customer_name": extracted.customer_name}, "reason": "Customer provided"}
     # 0. Awaiting amount
     if state == "awaiting_amount" or (pending_txn and pending_txn.amount is None):
         # Support Indic numerals (০-৯)
@@ -516,7 +523,13 @@ def _matching_customers(db: Session, shop_id: int, candidate_name: str) -> list[
     return []
 
 
-def fallback_extract_proposal(transcript: str, language: str | None = None) -> ExtractedProposal:
+def _looks_like_new_transaction(text: str) -> bool:
+    return bool(re.search(r"\b(sold|sell|diya|d[ií]l[aã]m|becha|bikri|gave|লেন|দিলাম|দিলোঁ|দিলে|বিক্ৰী|বেচি|দিয়া|দিলেন)\b", text, re.IGNORECASE))
+
+
+def fallback_extract_proposal(
+    transcript: str, language: str | None = None, context: dict | None = None
+) -> ExtractedProposal:
     text = transcript.strip()
     t_lower = text.lower()
 
@@ -566,7 +579,7 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
 
     # Amount extraction
     amount = None
-    money_match = re.search(r"(?:rs\.?|₹|inr)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:rupaye|rs|rupees|₹|/-|টকা|টাকা)", t_lower)
+    money_match = re.search(r"(?:rs\.?|₹|inr)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:rupaye|rupiya|rupiah|rupees?|rs\.?|₹|/-|টকা|টাকা)", t_lower)
     if money_match:
         val = money_match.group(1) or money_match.group(2)
         try:
@@ -581,7 +594,7 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
             (r"\b(dhai\s*sau|arhai\s*sho)\b|(আঢ়ৈশ|আড়াইশো|250)", 250),
             (r"\b(do\s*sau|dui\s*sho)\b|(দুশ|দুশো|200)", 200),
             (r"\b(dedh\s*sau|deedh\s*sau|der\s*sho)\b|(দেড়শো|দেৰশ|150)", 150),
-            (r"\b(ek\s*sau|sau|eksho|ek\s*sho)\b|(এশ|একশো|100)", 100),
+            (r"\b(ek\s*sau|sau|eksho|ek\s*sho)\b|(এশ|একশো|একশ|100)", 100),
             (r"\b(pachaas|pachas)\b|(পঞ্চাশ|50)", 50),
         ]
         for pat, val in word_amounts:
@@ -605,26 +618,56 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
             supplier_name = supp
             break
 
-    # Customer Name extraction
+    # Extract arbitrary proper-name phrases around common customer markers.
+    # Keep this language-neutral for names in Latin, Devanagari, Assamese or
+    # Bengali scripts, and exclude transaction vocabulary.
     customer_name = None
-    known_names = [
-        "Ramesh", "Suresh", "Anita", "Rajesh", "Priya", "Vikram",
-        "Sunita", "Manoj", "Pooja", "Deepak", "Geeta", "Amit",
-        "Babita", "Rahim", "Gupta", "Sharma", "Verma", "Patel", "Singh", "Yadav", "Kumar", "Shah", "Khan",
-        "ৰাজেশ", "রাজেশ", "ৰমেশ", "রমেশ", "ৰাহিম", "রহিম", "সুৰেশ", "সুরেশ", "অনিতা", "প্ৰিয়া", "প্রিয়া",
-        "সুনীতা", "সুনিতা", "বিক্ৰম", "বিক্রম", "মনোজ", "দীপক", "অমিত", "বাবিতা", "পূজা", "গীতা",
+    honorifics = r"(?:ji|jee|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)"
+    name_chars = r"[A-Za-z\u0900-\u097F\u0980-\u09FF][A-Za-z\u0900-\u097F\u0980-\u09FF.'’-]*"
+    name_patterns = [
+        rf"([\u0980-\u09FF]+?)\s*দা(?:ক)?(?=\s|$)",
+        rf"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){{0,2}})\s+(?:ji|jee|sahab|saab|bhai|bhaiya|da|didi|ko|को|কে|ক|ৰ|के\s+लिए|ke\s+liye)",
+        rf"({name_chars}(?:\s+{name_chars}){{0,2}})\s+(?:ji|jee|sahab|saab|bhai|bhaiya|দা|দিদি|দাদা|বাবু)\b",
+        rf"(?:ko|to)\s+({name_chars}(?:\s+{name_chars}){{0,1}})(?=\s+(?:for|को|কে|কো|₹|\d|rice|chawal|চাল|চাউল|sold|sell|gave|delivered))",
+        rf"for\s+({name_chars}(?:\s+{name_chars}){{0,1}})(?=\s*(?:$|₹|\d))",
+        rf"({name_chars}(?:\s+{name_chars}){{0,1}})\s+ke\s+naam\s+par",
+        rf"({name_chars}(?:\s+{name_chars}){{0,2}})\s+(?:ৰ নামত|এর নামে|এর জন্য|ৰ বাবে)",
+        rf"({name_chars}(?:\s+{name_chars}){{0,2}})(?:কে|ক)\s*(?=(?:দিল|বিক্ৰী|চাউল|চাল|₹|\d))",
+        rf"([A-Za-z\u0980-\u09FF]+?)(?:কে|ক)\s*",
+        rf"([\u0980-\u09FF]+?)\s*(?:দা|দাদা|দিদি)(?=\s)",
+        rf"([\u0980-\u09FF]+?)(?:ক|কলৈ)\s+",
     ]
+    stop_words = {"cash", "upi", "upa", "credit", "udhaar", "baaki", "baki", "rice", "chawal", "dal", "sugar", "salt", "soap", "biscuit", "packet", "rupees", "rupaye", "taka", "nagad", "maal", "customer", "grahak", "sale", "sold", "becha", "diya", "dilam", "দিলাম", "দিলোঁ", "দিলে", "টাকা", "টকাত", "নগদ", "বিক্ৰী", "for", "to", "ko", "में", "मेंदिया"}
     if not supplier_name:
-        for name in known_names:
-            if name in text:
-                customer_name = name
-                break
-        if not customer_name:
-            general_name = re.search(r"\b([A-Z\u0900-\u097F][a-zA-Z\u0900-\u097F]{2,15})\s+(?:ji|sahab|saab|bhai|bhaiya|da|didi|ko)\b", text)
-            if general_name:
-                cand = general_name.group(1).strip()
-                if cand.lower() not in {"aata", "chawal", "cheeni", "sugar", "rice", "dal", "tel", "oil", "stock", "maal", "dukaan", "grahak", "cash", "udhaar", "biscuit", "packet"}:
-                    customer_name = cand
+        for pattern in name_patterns:
+            match = re.search(pattern, text, flags=re.IGNORECASE)
+            if match:
+                candidate = _clean_customer_name(match.group(1).strip(" .,'’"))
+                candidate = re.sub(r"\s+(?:ji|jee|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)$", "", candidate, flags=re.IGNORECASE)
+                candidate = re.sub(r"\s+(?:for|to|ko)$", "", candidate, flags=re.IGNORECASE)
+                if candidate.casefold() not in stop_words and not any(part.casefold() in stop_words for part in candidate.split()):
+                    customer_name = candidate
+                    break
+    # Natural English and code-switched word orders often place product and
+    # amount before the customer ("sold rice to Morgan for 100"). Extract the
+    # phrase bounded by a customer marker and the next transaction marker.
+    if not customer_name and not supplier_name:
+        latin_name = r"[A-Za-z][A-Za-z.'’-]*(?:\s+[A-Za-z][A-Za-z.'’-]*){0,2}"
+        marker_patterns = (
+            rf"\b(?:to|for|customer\s+(?:named|called))\s+({latin_name}?)(?=\s+(?:for|with|on|at|in|cash|upi|credit|udhaar|baaki|sold|sell|gave|diya|dilam|₹|\d)|[।,;]|$)",
+            rf"\b({latin_name}?)\s+ke\s+liye\b",
+            rf"({latin_name}?)\s+(?:জি|দা|দিদি|কে|ক|কো|কলৈ|ৰ নামত|کے نام)\b",
+            rf"({latin_name}?)\s+(?:ko|ji|jee|sahab|saab|bhai|bhaiya|didi|uncle)\b",
+        )
+        for pattern in marker_patterns:
+            match = re.search(pattern, text, flags=re.IGNORECASE)
+            if match:
+                candidate = re.sub(r"\s+(?:for|with|on|at|in|to|ko)$", "", match.group(1).strip(" .,'’"), flags=re.IGNORECASE)
+                if candidate.casefold() not in stop_words and not any(part.casefold() in stop_words for part in candidate.split()):
+                    customer_name = candidate
+                    break
+    if customer_name:
+        customer_name = re.sub(r"\s+(?:ji|jee|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)$", "", customer_name, flags=re.IGNORECASE).strip()
 
     # Product Name extraction
     product_name = None
@@ -634,9 +677,13 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
         "Salt", "Tata Salt", "Namak", "Tea Leaves (Chai Patti)", "Tea Leaves", "Chai Patti", "Chai",
         "Soap", "Bath Soap", "Sabun", "Detergent", "Washing Powder",
         "Toothpaste", "Haldi", "Mirch", "Marie Gold Biscuits", "Biscuit",
-        "Maggi", "Ghee", "Desi Ghee", "Taaza Milk", "Milk", "Garam Masala",
+        "Maggi", "Ghee", "Desi Ghee", "Taaza Milk", "Milk", "Garam Masala", "Garm Masala",
         "চাউল", "চাল", "চেনি", "চিনি", "ডাল", "তেল", "গাখীৰ", "দুধ", "নিমখ", "লবণ", "আটা", "চাবোন", "সাবান", "চা",
     ]
+    if context and context.get("products"):
+        # Shop-specific catalog names let the offline fallback recognize more
+        # than the built-in demo vocabulary while retaining exact phrase match.
+        known_prods = sorted(set(known_prods + context["products"]), key=len, reverse=True)
     for prod in known_prods:
         if prod.lower() in t_lower:
             product_name = prod
@@ -835,6 +882,27 @@ async def handle_conversational_turn(
             if not user_explicit and stt_res.get("language") and stt_res["language"] != "unknown":
                 detected_lang = stt_res["language"]
         except HTTPException as exc:
+            if exc.status_code == 429:
+                return {
+                    "transcript": "", "language": detected_lang, "intent": "rate_limited",
+                    "status": "retryable_error",
+                    "retry_operation": "transcription",
+                    "conversation_state": pending_txn.conversation_state if pending_txn else None,
+                    "prompt_message": build_confirmation_question(
+                        pending_txn.type, pending_txn.amount,
+                        pending_txn.customer.name if pending_txn.customer else None,
+                        pending_txn.supplier.name if pending_txn.supplier else None,
+                        pending_txn.category, pending_txn.payment_method,
+                        pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                        pending_txn.items[0].quantity if pending_txn.items else None,
+                        pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                        pending_txn.conversation_state, detected_lang,
+                    ) if pending_txn else "Voice service is busy. Please try again shortly.",
+                    "transaction": serialize_transaction(pending_txn) if pending_txn else None,
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
+            if exc.status_code == 503:
+                raise HTTPException(503, "Speech transcription is temporarily unavailable. Your pending transaction is unchanged; retry when service is available.") from exc
             if exc.status_code == 422 and "speech" in exc.detail.lower():
                 prompt_msg = (
                     build_confirmation_question(
@@ -899,12 +967,21 @@ async def handle_conversational_turn(
             "ai_configured": bool(get_settings().groq_api_key),
         }
 
+    # A confirmed ID is terminal. If a client accidentally retains it while
+    # sending a fresh transaction utterance, do not bind that utterance to the
+    # old record; process it as a new proposal.
+    if pending_txn and pending_txn.status == TransactionStatus.confirmed and _looks_like_new_transaction(transcript):
+        pending_txn = None
+
     # -------------------------------------------------------------
     # CASE A: Follow-up on an existing pending transaction
     # -------------------------------------------------------------
     # A duplicate confirmation can arrive from a repeated tap, a queued audio
     # segment, or a network retry.  Never turn it into a new proposal and
     # never commit it again; report the already-final state instead.
+    if pending_txn and pending_txn.status == TransactionStatus.confirmed:
+        if _looks_like_new_transaction(transcript):
+            pending_txn = None
     if pending_txn and pending_txn.status == TransactionStatus.confirmed:
         already_recorded = {
             "hindi": "Yeh entry pehle hi darj ho chuki hai.",
@@ -1203,9 +1280,9 @@ async def handle_conversational_turn(
                 if len(customer_matches) == 1:
                     update_data["customer_id"] = customer_matches[0].id
                     update_data["category"] = None
+                elif len(customer_matches) > 1:
+                    return {"transcript": transcript, "language": detected_lang, "intent": "clarify", "status": "needs_clarification", "conversation_state": "awaiting_customer", "prompt_message": "This name matches multiple customers. Please say the full name or phone number.", "transaction": serialize_transaction(pending_txn), "ai_configured": bool(get_settings().groq_api_key)}
                 else:
-                    # Keep an unknown/ambiguous correction pending. It is
-                    # created only after explicit confirmation.
                     update_data["customer_id"] = None
                     update_data["category"] = f"new_cust:{clean_c or c_name}"
 
@@ -1223,7 +1300,7 @@ async def handle_conversational_turn(
                 next_state = "awaiting_amount"
             elif pending_txn.type == TransactionType.sale and not candidate_method:
                 next_state = "awaiting_payment_method"
-            elif pending_txn.type == TransactionType.sale and candidate_method == "credit" and not candidate_customer and not candidate_category.startswith("new_cust:"):
+            elif pending_txn.type == TransactionType.sale and not candidate_customer and (candidate_category.startswith("ambiguous_cust:") or (candidate_method == "credit" and not candidate_category.startswith("new_cust:"))):
                 next_state = "awaiting_customer"
             else:
                 next_state = None
@@ -1318,10 +1395,19 @@ async def handle_conversational_turn(
     if get_settings().groq_api_key:
         try:
             proposal = await groq_service.extract(transcript, detected_lang, context=ctx)
+        except HTTPException as exc:
+            if exc.status_code == 429:
+                # Whisper succeeded, so preserve the spoken transaction with
+                # deterministic extraction instead of making the shopkeeper
+                # repeat it or immediately retrying a rate-limited endpoint.
+                logger.warning("Groq operation=llm_extraction fallback=local_parser reason=rate_limited")
+                proposal = fallback_extract_proposal(transcript, detected_lang, context=ctx)
+            else:
+                proposal = fallback_extract_proposal(transcript, detected_lang, context=ctx)
         except Exception:
-            proposal = fallback_extract_proposal(transcript, detected_lang)
+            proposal = fallback_extract_proposal(transcript, detected_lang, context=ctx)
     else:
-        proposal = fallback_extract_proposal(transcript, detected_lang)
+        proposal = fallback_extract_proposal(transcript, detected_lang, context=ctx)
 
     if not proposal.is_transaction or not proposal.type:
         clarify_msg = build_clarification_response(
@@ -1342,6 +1428,7 @@ async def handle_conversational_turn(
     customer_id = None
     customer_name = proposal.customer_name
     is_new_customer = False
+    ambiguous_customer = False
     if proposal.customer_name:
         script_name_map = {
             "ৰাজেশ": "Rajesh", "রাজেশ": "Rajesh",
@@ -1366,6 +1453,11 @@ async def handle_conversational_turn(
         if len(customer_matches) == 1:
             customer_id = customer_matches[0].id
             customer_name = customer_matches[0].name
+        elif len(customer_matches) > 1:
+            customer_id = None
+            customer_name = search_term or norm_name
+            is_new_customer = False
+            ambiguous_customer = True
         else:
             # Genuinely new customer: Do NOT immediately create in DB; ask shopkeeper first!
             # Store the new customer name candidate in customer_name and set flag
@@ -1408,6 +1500,7 @@ async def handle_conversational_turn(
             "নিমখ": "Salt", "লবণ": "Salt", "namak": "Salt", "salt": "Salt",
             "আটা": "Atta", "atta": "Atta", "flour": "Atta",
             "চাবোন": "Soap", "সাবান": "Soap", "sabun": "Soap", "soap": "Soap",
+            "garm masala": "Garam Masala",
         }
         p_raw = proposal.product_name.strip().lower()
         canonical_prod = prod_script_map.get(p_raw, proposal.product_name)
@@ -1457,7 +1550,11 @@ async def handle_conversational_turn(
     clarification_question = None
 
     if proposal.type == TransactionType.sale:
-        if not proposal.amount:
+        if ambiguous_customer:
+            conversation_state = "awaiting_customer"
+            clarification_needed = True
+            clarification_question = "This name matches multiple customers. Please say the full name or phone number."
+        elif not proposal.amount:
             conversation_state = "awaiting_amount"
             clarification_needed = True
             clarification_question = build_confirmation_question(
@@ -1492,7 +1589,7 @@ async def handle_conversational_turn(
     # customer marker; that was the source of confirmed voice sales without a
     # customer record. Sales do not use category for ledger identity, while
     # this marker guarantees creation is deferred to explicit confirmation.
-    stored_category = f"new_cust:{customer_name}" if (is_new_customer and customer_name) else proposal.category
+    stored_category = (f"ambiguous_cust:{customer_name}" if ambiguous_customer else (f"new_cust:{customer_name}" if (is_new_customer and customer_name) else proposal.category))
 
     # Create pending transaction
     new_txn = create_transaction(

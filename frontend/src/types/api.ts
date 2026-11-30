@@ -163,10 +163,11 @@ export interface AnalyticsReport {
 export interface ConversationalTurnResponse {
   transcript: string
   language: string
-  intent: 'initial_proposal' | 'confirm' | 'reject' | 'correct' | 'repeat' | 'clarify' | 'unknown'
+  intent: 'initial_proposal' | 'confirm' | 'reject' | 'correct' | 'repeat' | 'clarify' | 'unknown' | 'rate_limited'
   prompt_message: string
-  status: 'awaiting_confirmation' | 'confirmed' | 'rejected' | 'needs_clarification' | 'cancelled'
+  status: 'awaiting_confirmation' | 'confirmed' | 'rejected' | 'needs_clarification' | 'cancelled' | 'retryable_error'
   transaction: Transaction | null
+  retry_operation?: 'transcription' | 'extraction'
   proposal?: {
     type?: TransactionType | null
     amount?: number | null

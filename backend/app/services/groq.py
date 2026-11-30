@@ -1,8 +1,11 @@
 import json
+import logging
 import httpx
 from fastapi import HTTPException, UploadFile
 from ..config import get_settings
 from ..schemas import ExtractedProposal
+
+logger = logging.getLogger(__name__)
 
 
 class GroqService:
@@ -73,7 +76,11 @@ class GroqService:
             response.raise_for_status()
             payload = response.json()
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(503, f"Speech transcription failed: {exc.response.status_code}") from exc
+            logger.warning("Groq operation=whisper_transcription status=%s detail=%s", exc.response.status_code, _safe_provider_detail(exc.response))
+            # Preserve provider status codes so callers can distinguish a
+            # retryable limit from an unavailable or invalid service.
+            code = 429 if exc.response.status_code == 429 else 503
+            raise HTTPException(code, f"Speech transcription failed: {exc.response.status_code}") from exc
         except httpx.HTTPError as exc:
             raise HTTPException(503, "Unable to reach the speech service") from exc
 
@@ -190,7 +197,10 @@ class GroqService:
                             "response_format": {"type": "json_object"},
                         },
                     )
-                if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                if response.status_code == 429:
+                    logger.warning("Groq operation=llm_extraction status=429 detail=%s", _safe_provider_detail(response))
+                    response.raise_for_status()
+                if response.status_code in (500, 502, 503, 504) and attempt < 2:
                     import asyncio
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
@@ -204,6 +214,10 @@ class GroqService:
             except (KeyError, json.JSONDecodeError, ValueError) as exc:
                 raise HTTPException(502, "The extraction service returned invalid data") from exc
             except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 429:
+                    logger.warning("Groq operation=llm_extraction status=%s detail=%s", exc.response.status_code, _safe_provider_detail(exc.response))
+                if exc.response.status_code == 429:
+                    raise HTTPException(429, "Transaction extraction rate limited") from exc
                 if attempt == 2:
                     raise HTTPException(exc.response.status_code, "Transaction extraction failed") from exc
             except httpx.HTTPError as exc:
@@ -212,3 +226,24 @@ class GroqService:
 
 
 groq_service = GroqService()
+
+
+def _safe_provider_detail(response: httpx.Response) -> str:
+    """Return only stable provider error identifiers, never echoed content."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return "provider returned a non-JSON error"
+
+    error = payload.get("error", {}) if isinstance(payload, dict) else {}
+    if not isinstance(error, dict):
+        return "provider returned an unstructured error"
+
+    # Groq's message may include request material. Log only short enum-like
+    # identifiers so diagnostics cannot accidentally expose prompts or keys.
+    safe_fields = []
+    for key in ("type", "code"):
+        value = error.get(key)
+        if isinstance(value, str) and value and len(value) <= 80 and value.replace("_", "").replace("-", "").isalnum():
+            safe_fields.append(f"{key}={value}")
+    return " ".join(safe_fields) if safe_fields else "provider error details omitted"

@@ -25,6 +25,8 @@ export function Voice() {
     turns,
     error,
     aiConfigured,
+    retryAvailable,
+    retryVoiceTurn,
     setLanguage,
     submitTurn,
     resetConversation,
@@ -108,6 +110,14 @@ export function Voice() {
       </div>
 
       {error && <ErrorBox message={error} />}
+      {retryAvailable && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+          <span>Voice service is rate-limited. This recording has been kept; retry it when ready.</span>
+          <button onClick={retryVoiceTurn} disabled={isProcessing} className="rounded-lg bg-amber-700 px-3 py-2 font-semibold text-white disabled:opacity-50">
+            Retry voice turn
+          </button>
+        </div>
+      )}
 
       {/* Guide Card for Judges and Users */}
       {showGuide && (

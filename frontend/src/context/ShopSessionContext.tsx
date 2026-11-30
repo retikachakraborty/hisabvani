@@ -33,6 +33,8 @@ interface ShopSessionContextType {
   submitTurn: (opts: { audio?: Blob; text?: string }) => Promise<void>
   resetConversation: () => void
   clearError: () => void
+  retryAvailable: boolean
+  retryVoiceTurn: () => void
   refreshShopAndSession: () => Promise<void>
 }
 
@@ -51,6 +53,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
   const [turns, setTurns] = useState<Turn[]>([])
   const [error, setError] = useState<string>('')
   const [aiConfigured, setAiConfigured] = useState<boolean>(true)
+  const [retryAvailable, setRetryAvailable] = useState(false)
 
   // Web Audio & VAD references
   const audioContextRef = useRef<AudioContext | null>(null)
@@ -71,7 +74,8 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
 
   // Single-owner restart refs
   const isProcessingRef = useRef<boolean>(false)        // true while backend round-trip is in flight
-  const turnQueueRef = useRef<{ audio?: Blob; text?: string } | null>(null) // queued turn while processing
+  const retryTurnRef = useRef<{ audio?: Blob; text?: string } | null>(null)
+  const retryPendingRef = useRef(false)
   const activeUtterancesRef = useRef<SpeechSynthesisUtterance[]>([]) // keep utterances alive (prevents GC drop)
   const stopReasonRef = useRef<'vad_turn' | 'tts_suppress' | 'user_stop' | null>(null)
   const ttsGenerationRef = useRef(0) // prevents a cancelled utterance restarting the recorder mid-response
@@ -114,6 +118,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       isListeningRef.current &&
       !isSpeakingUtteranceRef.current &&
       !isProcessingRef.current &&
+      !retryPendingRef.current &&
       mediaRecorderRef.current &&
       mediaRecorderRef.current.state === 'inactive'
     ) {
@@ -247,6 +252,10 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       window.dispatchEvent(new CustomEvent('hisabvani:customers-changed'))
     }
 
+    // Rate-limit feedback is shown in the UI. Speaking it would risk capturing
+    // the assistant audio and would make a transient provider error sound final.
+    if (res.status === 'retryable_error') return
+
     // Spoken confirmation
     if (res.prompt_message && (shop?.spoken_confirmations !== false)) {
       speakText(res.prompt_message, res.language || currentLanguageRef.current)
@@ -255,9 +264,10 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
 
   // Submit audio or text — the ONLY place that calls the backend voice API
   const submitTurn = useCallback(async (opts: { audio?: Blob; text?: string }) => {
-    // If already processing, queue this turn and return
+    // Never queue stale audio behind an in-flight turn. It can be replayed
+    // explicitly if the service returns a retryable response.
     if (isProcessingRef.current) {
-      turnQueueRef.current = opts
+      setError('A voice turn is still processing. Please wait for its response.')
       return
     }
     isProcessingRef.current = true
@@ -267,27 +277,41 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       const res = await api.conversationalVoiceTurn({
         audio: opts.audio,
         text: opts.text,
-        pending_transaction_id: pendingTxnRef.current?.id,
+        pending_transaction_id: pendingTxnRef.current?.status === 'pending' ? pendingTxnRef.current.id : undefined,
         language: currentLanguageRef.current,
         session_id: session?.id,
       })
       handleTurnResult(res)
+      if (res.status === 'retryable_error') {
+        // Extraction already has a usable transcript. Retry only the LLM call
+        // so a provider 429 does not immediately consume another Whisper call.
+        retryTurnRef.current = res.retry_operation === 'extraction' && res.transcript
+          ? { text: res.transcript }
+          : opts
+        retryPendingRef.current = true
+        setRetryAvailable(true)
+      } else {
+        retryTurnRef.current = null
+        retryPendingRef.current = false
+        setRetryAvailable(false)
+      }
     } catch (err) {
       setError((err as Error).message)
     } finally {
       isProcessingRef.current = false
       setIsProcessing(false)
-      // Drain any queued turn that arrived while we were busy
-      const queued = turnQueueRef.current
-      turnQueueRef.current = null
-      if (queued) {
-        // Recursive call — will set isProcessingRef again
-        submitTurn(queued)
-      } else {
-        checkAndResumeCapture()
-      }
+      checkAndResumeCapture()
     }
   }, [handleTurnResult, session?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const retryVoiceTurn = useCallback(() => {
+    const failedTurn = retryTurnRef.current
+    if (!failedTurn || isProcessingRef.current) return
+    retryTurnRef.current = null
+    retryPendingRef.current = false
+    setRetryAvailable(false)
+    void submitTurn(failedTurn)
+  }, [submitTurn])
 
   // Setup Continuous Web Audio VAD
   const startContinuousListening = async () => {
@@ -495,6 +519,9 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
   }
 
   const resetConversation = () => {
+    retryTurnRef.current = null
+    retryPendingRef.current = false
+    setRetryAvailable(false)
     setPendingTxn(null)
     setTurns([])
     setError('')
@@ -532,6 +559,8 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
         submitTurn,
         resetConversation,
         clearError: () => setError(''),
+        retryAvailable,
+        retryVoiceTurn,
         refreshShopAndSession,
       }}
     >

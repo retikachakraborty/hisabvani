@@ -185,6 +185,7 @@ class ConversationalTurnResponse(BaseModel):
     prompt_message: str
     status: str
     conversation_state: str | None = None
+    retry_operation: str | None = None
     transaction: TransactionOut | None = None
     proposal: ExtractedProposal | None = None
     ai_configured: bool = False
