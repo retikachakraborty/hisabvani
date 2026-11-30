@@ -1,0 +1,50 @@
+name: hisabvani
+
+services:
+  backend:
+    build:
+      context: ./backend
+    environment:
+      # Absolute SQLite path inside the persistent named volume.
+      DATABASE_URL: sqlite:////data/hisabvani.db
+      # Compose reads these from the host environment or a root .env file.
+      # They are never copied into the image or exposed to the frontend.
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_WHISPER_MODEL: ${GROQ_WHISPER_MODEL:-whisper-large-v3-turbo}
+      GROQ_EXTRACTION_MODEL: ${GROQ_EXTRACTION_MODEL:-openai/gpt-oss-120b}
+    ports:
+      - "8000:8000"
+    volumes:
+      - hisabvani-data:/data
+      - ./backend/app:/app/app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      # This is embedded in the Vite client at startup. It must be browser-reachable.
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/index.html:/app/index.html
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:5173/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  hisabvani-data:
+    name: hisabvani-data

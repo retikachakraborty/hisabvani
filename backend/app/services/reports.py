@@ -1,0 +1,433 @@
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from io import BytesIO
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from ..models import Customer, Product, Shop, Supplier, Transaction, TransactionItem, TransactionStatus, TransactionType
+from .accounting import customer_balance, supplier_balance
+
+
+def resolve_date_range(range_type: str | None, start_d: date | None, end_d: date | None) -> tuple[date, date, str]:
+    today = datetime.utcnow().date()
+    if range_type == "yesterday":
+        y = today - timedelta(days=1)
+        return y, y, "yesterday"
+    elif range_type == "last_7_days":
+        return today - timedelta(days=6), today, "last_7_days"
+    elif range_type == "last_30_days":
+        return today - timedelta(days=29), today, "last_30_days"
+    elif range_type in ("all_time", "total_business"):
+        return today - timedelta(days=30), today, "all_time"
+    elif range_type == "custom" and start_d and end_d:
+        return start_d, end_d, "custom"
+    return today, today, "today"
+
+
+def calculate_cogs_and_profit(db: Session, shop_id: int, start_dt: datetime, end_dt: datetime) -> tuple[Decimal, Decimal, bool]:
+    """
+    Calculate COGS (Cost of Goods Sold) and Gross Profit for confirmed sales in period.
+    Returns: (cogs, gross_profit, cost_data_incomplete)
+    """
+    sales = list(
+        db.scalars(
+            select(Transaction)
+            .where(
+                Transaction.shop_id == shop_id,
+                Transaction.status == TransactionStatus.confirmed,
+                Transaction.type == TransactionType.sale,
+                Transaction.created_at.between(start_dt, end_dt),
+            )
+            .options(selectinload(Transaction.items).selectinload(TransactionItem.product))
+        )
+    )
+
+    total_sales_revenue = sum((Decimal(str(s.amount or 0)) for s in sales), start=Decimal("0"))
+    total_cogs = Decimal("0")
+    cost_data_incomplete = False
+
+    for s in sales:
+        if not s.items:
+            # Sale without item breakdown: cannot compute exact COGS
+            cost_data_incomplete = True
+            continue
+        for item in s.items:
+            if not item.product or item.quantity is None:
+                cost_data_incomplete = True
+                continue
+            if item.product.cost_price is not None:
+                total_cogs += Decimal(str(item.product.cost_price)) * Decimal(str(item.quantity))
+            else:
+                cost_data_incomplete = True
+
+    gross_profit = total_sales_revenue - total_cogs
+    return total_cogs, gross_profit, cost_data_incomplete
+
+
+def daily_report(db: Session, shop_id: int, day: date | None = None) -> dict:
+    target = day or datetime.utcnow().date()
+    start = datetime.combine(target, time.min)
+    end = datetime.combine(target, time.max)
+
+    def total(kind: TransactionType, payment: str | None = None) -> Decimal:
+        clauses = [
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.type == kind,
+            Transaction.created_at.between(start, end),
+        ]
+        if payment:
+            clauses.append(Transaction.payment_method == payment)
+        return Decimal(db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(*clauses)) or 0)
+
+    total_sales = total(TransactionType.sale)
+    total_expenses = total(TransactionType.expense)
+    total_purchases = total(TransactionType.purchase)
+    cogs, gross_profit, cost_incomplete = calculate_cogs_and_profit(db, shop_id, start, end)
+    net_profit = gross_profit - total_expenses
+
+    # Customer balances
+    cust_balances = [
+        {"customer_id": c.id, "name": c.name, "outstanding_balance": customer_balance(db, c.id)}
+        for c in db.scalars(select(Customer).where(Customer.shop_id == shop_id))
+    ]
+
+    # Supplier balances
+    supp_balances = [
+        {"supplier_id": s.id, "name": s.name, "payable_balance": supplier_balance(db, s.id)}
+        for s in db.scalars(select(Supplier).where(Supplier.shop_id == shop_id))
+    ]
+
+    return {
+        "date": target,
+        "total_sales": total_sales,
+        "total_purchases": total_purchases,
+        "total_expenses": total_expenses,
+        "cogs": cogs,
+        "gross_profit": gross_profit,
+        "net_profit": net_profit,
+        "cash_received": total(TransactionType.sale, "cash"),
+        "upi_received": total(TransactionType.sale, "upi"),
+        "bank_received": total(TransactionType.sale, "bank"),
+        "credit_sales": total(TransactionType.sale, "credit"),
+        "repayments": total(TransactionType.payment),
+        "cost_data_incomplete": cost_incomplete,
+        "confirmed_transaction_count": db.scalar(
+            select(func.count(Transaction.id)).where(
+                Transaction.shop_id == shop_id,
+                Transaction.status == TransactionStatus.confirmed,
+                Transaction.created_at.between(start, end),
+            )
+        ) or 0,
+        "pending_transaction_count": db.scalar(
+            select(func.count(Transaction.id)).where(
+                Transaction.shop_id == shop_id, Transaction.status == TransactionStatus.pending
+            )
+        ) or 0,
+        "outstanding_customers": [item for item in cust_balances if item["outstanding_balance"] != 0],
+        "payable_suppliers": [item for item in supp_balances if item["payable_balance"] != 0],
+    }
+
+
+def analytics_report(
+    db: Session,
+    shop_id: int,
+    range_type: str | None = None,
+    start_d: date | None = None,
+    end_d: date | None = None,
+) -> dict:
+    start_date, end_date, resolved_label = resolve_date_range(range_type, start_d, end_d)
+    start_dt = datetime.combine(start_date, time.min)
+    end_dt = datetime.combine(end_date, time.max)
+
+    def total_range(kind: TransactionType, payment: str | None = None) -> Decimal:
+        clauses = [
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.type == kind,
+            Transaction.created_at.between(start_dt, end_dt),
+        ]
+        if payment:
+            clauses.append(Transaction.payment_method == payment)
+        return Decimal(db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(*clauses)) or 0)
+
+    total_sales = total_range(TransactionType.sale)
+    total_purchases = total_range(TransactionType.purchase)
+    total_expenses = total_range(TransactionType.expense)
+    cash_received = total_range(TransactionType.sale, "cash")
+    upi_received = total_range(TransactionType.sale, "upi")
+    bank_received = total_range(TransactionType.sale, "bank")
+    credit_sales = total_range(TransactionType.sale, "credit")
+
+    # Repayments (payments with customer_id)
+    repayments = Decimal(
+        db.scalar(
+            select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                Transaction.shop_id == shop_id,
+                Transaction.status == TransactionStatus.confirmed,
+                Transaction.type == TransactionType.payment,
+                Transaction.customer_id != None,  # noqa: E711
+                Transaction.created_at.between(start_dt, end_dt),
+            )
+        ) or 0
+    )
+
+    # Supplier payments (payments with supplier_id)
+    supplier_payments = Decimal(
+        db.scalar(
+            select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                Transaction.shop_id == shop_id,
+                Transaction.status == TransactionStatus.confirmed,
+                Transaction.type == TransactionType.payment,
+                Transaction.supplier_id != None,  # noqa: E711
+                Transaction.created_at.between(start_dt, end_dt),
+            )
+        ) or 0
+    )
+
+    cogs, gross_profit, cost_incomplete = calculate_cogs_and_profit(db, shop_id, start_dt, end_dt)
+    net_profit = gross_profit - total_expenses
+
+    # Time series day-by-day filling
+    delta = (end_date - start_date).days
+    time_series = []
+    for i in range(delta + 1):
+        cur_d = start_date + timedelta(days=i)
+        cur_start = datetime.combine(cur_d, time.min)
+        cur_end = datetime.combine(cur_d, time.max)
+
+        d_sales = Decimal(
+            db.scalar(
+                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                    Transaction.shop_id == shop_id,
+                    Transaction.status == TransactionStatus.confirmed,
+                    Transaction.type == TransactionType.sale,
+                    Transaction.created_at.between(cur_start, cur_end),
+                )
+            ) or 0
+        )
+        d_purchases = Decimal(
+            db.scalar(
+                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                    Transaction.shop_id == shop_id,
+                    Transaction.status == TransactionStatus.confirmed,
+                    Transaction.type == TransactionType.purchase,
+                    Transaction.created_at.between(cur_start, cur_end),
+                )
+            ) or 0
+        )
+        d_expenses = Decimal(
+            db.scalar(
+                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                    Transaction.shop_id == shop_id,
+                    Transaction.status == TransactionStatus.confirmed,
+                    Transaction.type == TransactionType.expense,
+                    Transaction.created_at.between(cur_start, cur_end),
+                )
+            ) or 0
+        )
+        _, d_gross, _ = calculate_cogs_and_profit(db, shop_id, cur_start, cur_end)
+        d_net = d_gross - d_expenses
+
+        time_series.append({
+            "date": cur_d.strftime("%Y-%m-%d"),
+            "sales": d_sales,
+            "purchases": d_purchases,
+            "expenses": d_expenses,
+            "gross_profit": d_gross,
+            "net_profit": d_net,
+        })
+
+    # Inventory Valuation & Low Stock
+    shop = db.get(Shop, shop_id)
+    threshold = shop.low_stock_threshold if shop else 5
+
+    products = list(db.scalars(select(Product).where(Product.shop_id == shop_id)))
+    inventory_val = Decimal("0")
+    low_stock_items = []
+    for p in products:
+        if p.cost_price is not None:
+            inventory_val += Decimal(str(p.cost_price)) * Decimal(str(p.stock_quantity))
+        if p.stock_quantity <= threshold:
+            low_stock_items.append({
+                "id": p.id,
+                "name": p.name,
+                "stock_quantity": p.stock_quantity,
+                "unit": p.unit,
+                "selling_price": p.selling_price,
+            })
+
+    # Customers with outstanding balances
+    cust_balances = [
+        {"customer_id": c.id, "name": c.name, "phone": c.phone, "outstanding_balance": customer_balance(db, c.id)}
+        for c in db.scalars(select(Customer).where(Customer.shop_id == shop_id))
+    ]
+    outstanding_customers = [c for c in cust_balances if c["outstanding_balance"] != 0]
+
+    # Suppliers with payable balances
+    supp_balances = [
+        {"supplier_id": s.id, "name": s.name, "phone": s.phone, "payable_balance": supplier_balance(db, s.id)}
+        for s in db.scalars(select(Supplier).where(Supplier.shop_id == shop_id))
+    ]
+    payable_suppliers = [s for s in supp_balances if s["payable_balance"] != 0]
+
+    return {
+        "date_range": resolved_label,
+        "start_date": start_date.strftime("%Y-%m-%d"),
+        "end_date": end_date.strftime("%Y-%m-%d"),
+        "total_sales": total_sales,
+        "total_purchases": total_purchases,
+        "total_expenses": total_expenses,
+        "gross_profit": gross_profit,
+        "net_profit": net_profit,
+        "cash_received": cash_received,
+        "cash_sales": cash_received,
+        "upi_received": upi_received,
+        "upi_sales": upi_received,
+        "bank_received": bank_received,
+        "credit_sales": credit_sales,
+        "repayments": repayments,
+        "supplier_payments": supplier_payments,
+        "cost_data_incomplete": cost_incomplete,
+        "time_series": time_series,
+        "inventory_valuation": inventory_val,
+        "low_stock_count": len(low_stock_items),
+        "low_stock_products": low_stock_items,
+        "outstanding_customers": outstanding_customers,
+        "payable_suppliers": payable_suppliers,
+    }
+
+
+def export_excel(report: dict) -> BytesIO:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Financial Summary"
+
+    # Header styling
+    title_font = Font(name="Arial", size=14, bold=True, color="064E3B")
+    section_font = Font(name="Arial", size=11, bold=True, color="1F2937")
+    header_fill = PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid")
+
+    sheet.append(["HisabVani Financial Report"])
+    sheet["A1"].font = title_font
+
+    date_label = f"Period: {report.get('start_date', report.get('date'))} to {report.get('end_date', report.get('date'))}"
+    sheet.append([date_label])
+    sheet.append([])
+
+    sheet.append(["Metric", "Amount (INR)"])
+    sheet["A4"].fill = header_fill
+    sheet["B4"].fill = header_fill
+    sheet["A4"].font = section_font
+    sheet["B4"].font = section_font
+
+    metrics = [
+        ("Total Sales Revenue", float(report.get("total_sales", 0))),
+        ("Total Inventory Purchases", float(report.get("total_purchases", 0))),
+        ("Total Operating Expenses", float(report.get("total_expenses", 0))),
+        ("Gross Profit (Sales - COGS)", float(report.get("gross_profit", 0))),
+        ("Net Operating Profit", float(report.get("net_profit", 0))),
+        ("Cash Received", float(report.get("cash_received", 0))),
+        ("UPI Received", float(report.get("upi_received", 0))),
+        ("Credit Given (Udhaar)", float(report.get("credit_sales", 0))),
+        ("Customer Repayments Collected", float(report.get("repayments", 0))),
+        ("Supplier Payments Made", float(report.get("supplier_payments", 0))),
+    ]
+
+    for label, val in metrics:
+        sheet.append([label, val])
+
+    if "outstanding_customers" in report and report["outstanding_customers"]:
+        sheet.append([])
+        sheet.append(["Customer Khata (Receivables)", "Outstanding Balance (INR)"])
+        for item in report["outstanding_customers"]:
+            sheet.append([item["name"], float(item["outstanding_balance"])])
+
+    if "payable_suppliers" in report and report["payable_suppliers"]:
+        sheet.append([])
+        sheet.append(["Supplier Khata (Payables)", "Payable Balance (INR)"])
+        for item in report["payable_suppliers"]:
+            sheet.append([item["name"], float(item["payable_balance"])])
+
+    sheet.column_dimensions["A"].width = 36
+    sheet.column_dimensions["B"].width = 24
+
+    output = BytesIO()
+    book.save(output)
+    output.seek(0)
+    return output
+
+
+def export_pdf(report: dict) -> BytesIO:
+    output = BytesIO()
+    pdf = canvas.Canvas(output, pagesize=A4)
+    y = 800
+
+    pdf.setFont("Helvetica-Bold", 16)
+    pdf.setFillColor(colors.HexColor("#065F46"))
+    pdf.drawString(48, y, "HisabVani Financial Report")
+    y -= 24
+
+    pdf.setFont("Helvetica", 10)
+    pdf.setFillColor(colors.HexColor("#4B5563"))
+    date_str = f"Period: {report.get('start_date', report.get('date'))} to {report.get('end_date', report.get('date'))}"
+    pdf.drawString(48, y, date_str)
+    y -= 28
+
+    pdf.setFont("Helvetica-Bold", 11)
+    pdf.setFillColor(colors.HexColor("#111827"))
+    pdf.drawString(48, y, "Business Financial Summary:")
+    y -= 20
+
+    pdf.setFont("Helvetica", 10)
+    metrics = [
+        ("Total Sales Revenue", report.get("total_sales", 0)),
+        ("Total Inventory Purchases", report.get("total_purchases", 0)),
+        ("Total Operating Expenses", report.get("total_expenses", 0)),
+        ("Gross Profit (Sales - COGS)", report.get("gross_profit", 0)),
+        ("Net Operating Profit", report.get("net_profit", 0)),
+        ("Cash Received", report.get("cash_received", 0)),
+        ("UPI Received", report.get("upi_received", 0)),
+        ("Credit Given (Udhaar)", report.get("credit_sales", 0)),
+        ("Customer Repayments Collected", report.get("repayments", 0)),
+        ("Supplier Payments Made", report.get("supplier_payments", 0)),
+    ]
+
+    for label, val in metrics:
+        pdf.drawString(54, y, f"• {label}:")
+        pdf.drawRightString(540, y, f"INR {val:,.2f}" if isinstance(val, (int, float, Decimal)) else str(val))
+        y -= 18
+
+    # Customer Receivables
+    if report.get("outstanding_customers"):
+        y -= 12
+        pdf.setFont("Helvetica-Bold", 11)
+        pdf.drawString(48, y, "Customer Receivables (Khata):")
+        y -= 18
+        pdf.setFont("Helvetica", 9)
+        for item in report["outstanding_customers"][:6]:
+            pdf.drawString(54, y, f"• {item['name']}")
+            pdf.drawRightString(540, y, f"INR {float(item['outstanding_balance']):,.2f}")
+            y -= 15
+
+    # Supplier Payables
+    if report.get("payable_suppliers"):
+        y -= 12
+        pdf.setFont("Helvetica-Bold", 11)
+        pdf.drawString(48, y, "Supplier Payables:")
+        y -= 18
+        pdf.setFont("Helvetica", 9)
+        for item in report["payable_suppliers"][:6]:
+            pdf.drawString(54, y, f"• {item['name']}")
+            pdf.drawRightString(540, y, f"INR {float(item['payable_balance']):,.2f}")
+            y -= 15
+
+    pdf.save()
+    output.seek(0)
+    return output

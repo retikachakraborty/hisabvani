@@ -1,0 +1,7 @@
+[
+  {"language": "Hindi", "transcript": "Ramesh ko 500 rupaye ka samaan udhaar diya.", "expected": {"type": "sale", "amount": 500, "payment_method": "credit", "customer_name": "Ramesh"}},
+  {"language": "Hindi", "transcript": "300 rupaye ka petrol kharcha hua.", "expected": {"type": "expense", "amount": 300, "category": "transport"}},
+  {"language": "Bengali", "transcript": "রাহিমকে ২০০ টাকার মাল বাকিতে দিলাম।", "expected": {"type": "sale", "amount": 200, "payment_method": "credit", "customer_name": "Rahim"}},
+  {"language": "Assamese", "transcript": "ৰমেশে ২০০ টকা ঘূৰাই দিলে।", "expected": {"type": "payment", "amount": 200, "customer_name": "Ramesh"}},
+  {"language": "English", "transcript": "I bought five packets of tea for 400 rupees cash.", "expected": {"type": "purchase", "amount": 400, "payment_method": "cash"}}
+]
