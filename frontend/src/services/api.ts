@@ -58,7 +58,7 @@ export const api = {
   pause: (id: number) => request<Session>(`/api/sessions/${id}/pause`, { method: 'POST' }),
   resume: (id: number) => request<Session>(`/api/sessions/${id}/resume`, { method: 'POST' }),
   end: (id: number) => request<Session>(`/api/sessions/${id}/end`, { method: 'POST' }),
-  customers: (q = '') => request<Customer[]>(`/api/customers${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  customers: (q = '') => request<Customer[]>(`/api/customers${q ? `?q=${encodeURIComponent(q)}` : ''}`, { cache: 'no-store' }),
   addCustomer: (data: { name: string; phone?: string }) => request<Customer>('/api/customers', { method: 'POST', body: JSON.stringify(data) }),
   updateCustomer: (id: number, data: { name: string; phone?: string }) => request<Customer>(`/api/customers/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   ledger: (id: number) => request<{ customer: Customer; total_purchases: number; credit_given: number; payments_received: number; remaining_balance: number; transactions: Transaction[] }>(`/api/customers/${id}/ledger`),

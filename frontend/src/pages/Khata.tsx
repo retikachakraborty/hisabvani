@@ -62,6 +62,12 @@ export function Khata() {
     loadSuppliers()
   }, [loadCustomers, loadSuppliers])
 
+  useEffect(() => {
+    const refreshCustomers = () => loadCustomers()
+    window.addEventListener('hisabvani:customers-changed', refreshCustomers)
+    return () => window.removeEventListener('hisabvani:customers-changed', refreshCustomers)
+  }, [loadCustomers])
+
   // Load Customer Ledger
   useEffect(() => {
     if (selectedCustId) {

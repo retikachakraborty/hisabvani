@@ -483,6 +483,39 @@ def _required_conversation_state(txn: Transaction) -> str | None:
     return None
 
 
+def _clean_customer_name(name: str) -> str:
+    """Remove spoken honorifics without changing the customer name itself."""
+    return re.sub(
+        r"\b(ji|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)\b",
+        "",
+        name,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+def _matching_customers(db: Session, shop_id: int, candidate_name: str) -> list[Customer]:
+    """Return safe customer matches; never choose arbitrarily among duplicates."""
+    clean_name = _clean_customer_name(candidate_name)
+    if not clean_name:
+        return []
+    customers = list(db.scalars(select(Customer).where(Customer.shop_id == shop_id)))
+    exact = [customer for customer in customers if customer.name.strip().casefold() == clean_name.casefold()]
+    if exact:
+        return exact
+
+    # "Rajesh" may safely resolve to "Rajesh Sharma" only when there is one
+    # such first-name match. Multiple people with the same first name must be
+    # clarified instead of silently merging their ledger histories.
+    if len(clean_name.split()) == 1:
+        first_name_matches = [
+            customer
+            for customer in customers
+            if customer.name.strip().split() and customer.name.strip().split()[0].casefold() == clean_name.casefold()
+        ]
+        return first_name_matches
+    return []
+
+
 def fallback_extract_proposal(transcript: str, language: str | None = None) -> ExtractedProposal:
     text = transcript.strip()
     t_lower = text.lower()
@@ -1070,17 +1103,38 @@ async def handle_conversational_turn(
         # Step 4: Affirmative Confirmation
         if intent == "confirm":
             if pending_txn.category and pending_txn.category.startswith("new_cust:"):
-                cand_name = pending_txn.category.split(":", 1)[1]
-                new_cust = Customer(shop_id=shop.id, name=cand_name)
-                db.add(new_cust)
-                db.commit()
-                db.refresh(new_cust)
-                pending_txn.customer_id = new_cust.id
+                cand_name = _clean_customer_name(pending_txn.category.split(":", 1)[1])
+                matching_customers = _matching_customers(db, shop.id, cand_name)
+                if len(matching_customers) > 1:
+                    # Same display names cannot be safely distinguished by
+                    # voice alone. Keep the transaction pending instead of
+                    # attaching it to an arbitrary customer's history.
+                    return {
+                        "transcript": transcript,
+                        "language": detected_lang,
+                        "intent": "clarify",
+                        "status": "needs_clarification",
+                        "conversation_state": pending_txn.conversation_state,
+                        "prompt_message": build_clarification_response(
+                            "Is naam ke ek se zyada grahak hain; kripya poora naam ya phone number batayein.",
+                            detected_lang,
+                        ),
+                        "transaction": serialize_transaction(pending_txn),
+                        "ai_configured": bool(get_settings().groq_api_key),
+                    }
+
+                # Do not commit independently here. The customer, its ID on
+                # the transaction, and transaction confirmation share the
+                # commit in confirm_transaction below, so success is never
+                # announced before every write has succeeded.
+                customer = matching_customers[0] if matching_customers else Customer(shop_id=shop.id, name=cand_name)
+                if not matching_customers:
+                    db.add(customer)
+                    db.flush()
+                pending_txn.customer_id = customer.id
                 pending_txn.category = None
                 pending_txn.clarification_needed = False
                 pending_txn.conversation_state = "awaiting_confirmation"
-                db.commit()
-                db.refresh(pending_txn)
 
             if pending_txn.clarification_needed:
                 prompt_msg = build_clarification_response(
@@ -1144,20 +1198,16 @@ async def handle_conversational_turn(
 
             if "customer_name" in corrected_fields:
                 c_name = corrected_fields["customer_name"].strip()
-                clean_c = re.sub(r"\b(ji|sahab|saab|bhai|bhaiya|da|didi)\b", "", c_name, flags=re.IGNORECASE).strip()
-                c_match = db.scalar(
-                    select(Customer).where(Customer.shop_id == shop.id, (Customer.name.ilike(f"%{c_name}%")) | (Customer.name.ilike(f"%{clean_c}%")))
-                )
-                if c_match:
-                    update_data["customer_id"] = c_match.id
+                clean_c = _clean_customer_name(c_name)
+                customer_matches = _matching_customers(db, shop.id, clean_c)
+                if len(customer_matches) == 1:
+                    update_data["customer_id"] = customer_matches[0].id
                     update_data["category"] = None
                 else:
-                    new_cust = Customer(shop_id=shop.id, name=clean_c or c_name)
-                    db.add(new_cust)
-                    db.commit()
-                    db.refresh(new_cust)
-                    update_data["customer_id"] = new_cust.id
-                    update_data["category"] = None
+                    # Keep an unknown/ambiguous correction pending. It is
+                    # created only after explicit confirmation.
+                    update_data["customer_id"] = None
+                    update_data["category"] = f"new_cust:{clean_c or c_name}"
 
             if "payment_method" in corrected_fields:
                 update_data["payment_method"] = corrected_fields["payment_method"]
@@ -1309,30 +1359,13 @@ async def handle_conversational_turn(
         c_raw = proposal.customer_name.strip()
         norm_name = script_name_map.get(c_raw, c_raw)
         # Match against existing shop customers using exact match or first-name match
-        clean_name = re.sub(r"\b(ji|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)\b", "", norm_name, flags=re.IGNORECASE).strip()
+        clean_name = _clean_customer_name(norm_name)
         search_term = clean_name if clean_name else norm_name
 
-        existing_customers = list(db.scalars(select(Customer).where(Customer.shop_id == shop.id)))
-        matched_cust = None
-
-        # 1. Exact match (case-insensitive)
-        for ec in existing_customers:
-            if ec.name.strip().lower() == norm_name.lower() or ec.name.strip().lower() == search_term.lower():
-                matched_cust = ec
-                break
-
-        # 2. First name match (e.g., "Rajesh" matches "Rajesh Kumar")
-        if not matched_cust and search_term:
-            for ec in existing_customers:
-                ec_first = ec.name.strip().split()[0].lower()
-                st_first = search_term.lower().split()[0]
-                if ec_first == st_first:
-                    matched_cust = ec
-                    break
-
-        if matched_cust:
-            customer_id = matched_cust.id
-            customer_name = matched_cust.name
+        customer_matches = _matching_customers(db, shop.id, search_term)
+        if len(customer_matches) == 1:
+            customer_id = customer_matches[0].id
+            customer_name = customer_matches[0].name
         else:
             # Genuinely new customer: Do NOT immediately create in DB; ask shopkeeper first!
             # Store the new customer name candidate in customer_name and set flag
@@ -1455,8 +1488,11 @@ async def handle_conversational_turn(
             proposal.type, None, customer_name, supplier_name, proposal.category, None, None, None, None, "awaiting_amount", detected_lang
         )
 
-    # If new customer candidate, store tag in category if category is empty
-    stored_category = f"new_cust:{customer_name}" if (is_new_customer and customer_name and not proposal.category) else proposal.category
+    # A category extracted from the utterance must never erase the pending new
+    # customer marker; that was the source of confirmed voice sales without a
+    # customer record. Sales do not use category for ledger identity, while
+    # this marker guarantees creation is deferred to explicit confirmation.
+    stored_category = f"new_cust:{customer_name}" if (is_new_customer and customer_name) else proposal.category
 
     # Create pending transaction
     new_txn = create_transaction(

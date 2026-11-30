@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.database import Base, engine, SessionLocal
 from app.main import app
-from app.models import Product, Transaction, TransactionStatus
+from app.models import Customer, Product, Transaction, TransactionStatus
 from app.services.seed import seed_demo_data
 
 
@@ -370,6 +370,76 @@ def test_bala_upa_multiturn_sale_keeps_context_and_confirms_once(client):
         json={"text": "confirm", "pending_transaction_id": txn_id, "language": "Hindi"},
     ).json()
     assert again["status"] == "confirmed"
+
+
+def test_voice_new_customer_persists_and_is_searchable_after_confirmation(client):
+    """A voice candidate becomes one persisted, searchable customer only on confirmation."""
+    db = SessionLocal()
+    seed_demo_data(db, force=True)
+    db.close()
+
+    proposed = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "Bala ji ko 125 rupaye ka samaan udhaar diya.", "language": "Hindi"},
+    ).json()
+    transaction_id = proposed["transaction"]["id"]
+    assert proposed["transaction"]["customer_id"] is None
+    assert proposed["transaction"]["category"] == "new_cust:Bala"
+    assert client.get("/api/customers?q=Bala").json() == []
+
+    confirmed = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "हाँ कर दो", "pending_transaction_id": transaction_id, "language": "Hindi"},
+    ).json()
+    assert confirmed["status"] == "confirmed"
+    customer_id = confirmed["transaction"]["customer_id"]
+    assert customer_id is not None
+    assert confirmed["transaction"]["customer_name"] == "Bala"
+
+    # This is the same query Khata issues when the user searches the list.
+    searched = client.get("/api/customers?q=Bala").json()
+    assert [{"id": customer["id"], "name": customer["name"]} for customer in searched] == [
+        {"id": customer_id, "name": "Bala"}
+    ]
+
+    # A queued/retried confirmation must not create a second customer or sale.
+    duplicate = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "हाँ कर दो", "pending_transaction_id": transaction_id, "language": "Hindi"},
+    ).json()
+    assert duplicate["status"] == "confirmed"
+    db = SessionLocal()
+    try:
+        assert db.query(Customer).filter(Customer.name == "Bala").count() == 1
+        assert db.query(Transaction).filter(Transaction.id == transaction_id).count() == 1
+    finally:
+        db.close()
+
+
+def test_voice_does_not_merge_ambiguous_duplicate_customer_names(client):
+    """A first-name-only voice match must not attach a sale to either Bala."""
+    db = SessionLocal()
+    seed_demo_data(db, force=True)
+    db.close()
+    assert client.post("/api/customers", json={"name": "Bala Singh"}).status_code == 201
+    assert client.post("/api/customers", json={"name": "Bala Devi"}).status_code == 201
+
+    proposed = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "Bala ji ko 125 rupaye ka samaan udhaar diya.", "language": "Hindi"},
+    ).json()
+    transaction_id = proposed["transaction"]["id"]
+    unresolved = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "हाँ कर दो", "pending_transaction_id": transaction_id, "language": "Hindi"},
+    ).json()
+
+    assert unresolved["status"] == "needs_clarification"
+    assert unresolved["transaction"]["status"] == "pending"
+    assert unresolved["transaction"]["customer_id"] is None
+    assert {customer["name"] for customer in client.get("/api/customers?q=Bala").json()} == {
+        "Bala Singh", "Bala Devi"
+    }
 
 
 def test_payment_correction_after_selection_remains_pending(client):

@@ -240,6 +240,13 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       setPendingTxn(res.transaction)
     }
 
+    // Khata may remain mounted in a browser history view. Notify it only
+    // after the backend has confirmed the transaction (and any new customer)
+    // was committed, so its next fetch cannot show a stale customer list.
+    if (res.status === 'confirmed' && res.transaction?.customer_id) {
+      window.dispatchEvent(new CustomEvent('hisabvani:customers-changed'))
+    }
+
     // Spoken confirmation
     if (res.prompt_message && (shop?.spoken_confirmations !== false)) {
       speakText(res.prompt_message, res.language || currentLanguageRef.current)
