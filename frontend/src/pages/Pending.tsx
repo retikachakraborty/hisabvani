@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { Check, Plus, X } from 'lucide-react'
 import { api } from '../services/api'
-import type { Customer, Product, Supplier, Transaction, TransactionItem, TransactionType } from '../types/api'
-import { Card, ErrorBox, button, input, money } from '../components/ui'
+import type { TransactionItem, TransactionType } from '../types/api'
+import { Card, ErrorBox, Loading, button, input, money } from '../components/ui'
+import { useResource } from '../hooks/useResource'
 
 export function Pending() {
-  const [items, setItems] = useState<Transaction[]>([])
-  const [customers, setCustomers] = useState<Customer[]>([])
-  const [suppliers, setSuppliers] = useState<Supplier[]>([])
-  const [products, setProducts] = useState<Product[]>([])
   const [error, setError] = useState('')
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({
@@ -23,18 +20,20 @@ export function Pending() {
     adjustment_direction: 'increase' as 'increase' | 'decrease',
   })
 
+  const itemsResource = useResource(useCallback(() => api.pendingTransactions(), []))
+  const customersResource = useResource(useCallback(() => api.customers(), []))
+  const productsResource = useResource(useCallback(() => api.products(), []))
+  const suppliersResource = useResource(useCallback(() => api.suppliers(), []))
+  const items = itemsResource.data
+  const customers = customersResource.data ?? []
+  const products = productsResource.data ?? []
+  const suppliers = suppliersResource.data ?? []
   const load = useCallback(() => {
-    Promise.all([api.pendingTransactions(), api.customers(), api.products(), api.suppliers()])
-      .then(([t, c, p, s]) => {
-        setItems(t)
-        setCustomers(c)
-        setProducts(p)
-        setSuppliers(s)
-      })
-      .catch((e: Error) => setError(e.message))
-  }, [])
-
-  useEffect(load, [load])
+    void itemsResource.reload()
+    void customersResource.reload()
+    void productsResource.reload()
+    void suppliersResource.reload()
+  }, [itemsResource.reload, customersResource.reload, productsResource.reload, suppliersResource.reload])
 
   async function act(id: number, action: 'confirm' | 'reject') {
     setError('')
@@ -111,6 +110,10 @@ export function Pending() {
       </div>
 
       {error && <ErrorBox message={error} retry={load} />}
+      {itemsResource.error && <ErrorBox message={`Pending entries: ${itemsResource.error}`} retry={() => { void itemsResource.reload() }} />}
+      {customersResource.error && <ErrorBox message={`Customers: ${customersResource.error}`} retry={() => { void customersResource.reload() }} />}
+      {productsResource.error && <ErrorBox message={`Products: ${productsResource.error}`} retry={() => { void productsResource.reload() }} />}
+      {suppliersResource.error && <ErrorBox message={`Suppliers: ${suppliersResource.error}`} retry={() => { void suppliersResource.reload() }} />}
 
       {showForm && (
         <Card>
@@ -150,6 +153,8 @@ export function Pending() {
                     className={input}
                   >
                     <option value="">Select product</option>
+                    {productsResource.loading && <option value="" disabled>Loading products…</option>}
+                    {productsResource.data?.length === 0 && <option value="" disabled>No products available</option>}
                     {products.map(p => (
                       <option key={p.id} value={p.id}>{p.name} ({p.stock_quantity} {p.unit})</option>
                     ))}
@@ -206,6 +211,7 @@ export function Pending() {
                       className={input}
                     >
                       <option value="">No supplier selected</option>
+                      {suppliersResource.loading && <option value="" disabled>Loading suppliers…</option>}
                       {suppliers.map(s => (
                         <option value={s.id} key={s.id}>{s.name}</option>
                       ))}
@@ -221,6 +227,7 @@ export function Pending() {
                         className={input}
                       >
                         <option value="">No customer</option>
+                        {customersResource.loading && <option value="" disabled>Loading customers…</option>}
                         {customers.map(c => (
                           <option value={c.id} key={c.id}>{c.name}</option>
                         ))}
@@ -234,6 +241,7 @@ export function Pending() {
                         className={input}
                       >
                         <option value="">No supplier</option>
+                        {suppliersResource.loading && <option value="" disabled>Loading suppliers…</option>}
                         {suppliers.map(s => (
                           <option value={s.id} key={s.id}>{s.name}</option>
                         ))}
@@ -249,6 +257,7 @@ export function Pending() {
                       className={input}
                     >
                       <option value="">No customer</option>
+                      {customersResource.loading && <option value="" disabled>Loading customers…</option>}
                       {customers.map(c => (
                         <option value={c.id} key={c.id}>{c.name}</option>
                       ))}
@@ -274,7 +283,11 @@ export function Pending() {
         </Card>
       )}
 
-      {!items.length ? (
+      {itemsResource.loading ? (
+        <Card><Loading /></Card>
+      ) : !items ? (
+        <ErrorBox message={itemsResource.error || 'Pending entries could not be loaded.'} retry={() => { void itemsResource.reload() }} />
+      ) : !items.length ? (
         <Card><p className="py-8 text-center text-slate-500">Nothing needs review right now. All transactions are up to date.</p></Card>
       ) : (
         <div className="grid gap-4 lg:grid-cols-2">

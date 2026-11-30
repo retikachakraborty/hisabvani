@@ -13,8 +13,11 @@ export interface Turn {
 
 interface ShopSessionContextType {
   shop: Shop | null
+  shopLoading: boolean
+  shopError: string
   session: Session | null
-  sessionStatus: 'active' | 'paused' | 'ended'
+  sessionStatus: 'loading' | 'active' | 'paused' | 'ended'
+  sessionError: string
   isListening: boolean
   isProcessing: boolean
   isSpeaking: boolean
@@ -42,8 +45,11 @@ const ShopSessionContext = createContext<ShopSessionContextType | null>(null)
 
 export function ShopSessionProvider({ children }: { children: React.ReactNode }) {
   const [shop, setShop] = useState<Shop | null>(null)
+  const [shopLoading, setShopLoading] = useState(true)
+  const [shopError, setShopError] = useState('')
   const [session, setSession] = useState<Session | null>(null)
-  const [sessionStatus, setSessionStatus] = useState<'active' | 'paused' | 'ended'>('ended')
+  const [sessionStatus, setSessionStatus] = useState<'loading' | 'active' | 'paused' | 'ended'>('loading')
+  const [sessionError, setSessionError] = useState('')
   const [isListening, setIsListening] = useState<boolean>(false)
   const [isProcessing, setIsProcessing] = useState<boolean>(false)
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false)
@@ -71,6 +77,8 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
   const isListeningRef = useRef<boolean>(false)
   const pendingTxnRef = useRef<Transaction | null>(null)
   const currentLanguageRef = useRef<string>('Hindi')
+  const shopRequestIdRef = useRef(0)
+  const sessionRequestIdRef = useRef(0)
 
   // Single-owner restart refs
   const isProcessingRef = useRef<boolean>(false)        // true while backend round-trip is in flight
@@ -87,23 +95,30 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
 
   // Load shop & session on start
   const refreshShopAndSession = useCallback(async () => {
-    try {
-      const [s, sess] = await Promise.all([api.shop(), api.currentSession()])
+    const shopRequestId = ++shopRequestIdRef.current
+    const sessionRequestId = ++sessionRequestIdRef.current
+    setShopLoading(true)
+    setShopError('')
+    setSessionError('')
+
+    const shopRequest = api.shop().then(s => {
+      if (shopRequestId !== shopRequestIdRef.current) return
       setShop(s)
-      if (s.preferred_language) {
-        setCurrentLanguage(s.preferred_language)
-      }
+      if (s.preferred_language) setCurrentLanguage(s.preferred_language)
+    }).catch((error: Error) => {
+      if (shopRequestId === shopRequestIdRef.current) setShopError(error.message)
+    }).finally(() => {
+      if (shopRequestId === shopRequestIdRef.current) setShopLoading(false)
+    })
+
+    const sessionRequest = api.currentSession().then(sess => {
+      if (sessionRequestId !== sessionRequestIdRef.current) return
       setSession(sess)
-      if (sess && sess.status === 'active') {
-        setSessionStatus('active')
-      } else if (sess && sess.status === 'paused') {
-        setSessionStatus('paused')
-      } else {
-        setSessionStatus('ended')
-      }
-    } catch {
-      // Offline or network error
-    }
+      setSessionStatus(sess?.status ?? 'ended')
+    }).catch((error: Error) => {
+      if (sessionRequestId === sessionRequestIdRef.current) setSessionError(error.message)
+    })
+    await Promise.all([shopRequest, sessionRequest])
   }, [])
 
   useEffect(() => {
@@ -467,6 +482,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       const s = await api.startSession()
       setSession(s)
       setSessionStatus('active')
+      setSessionError('')
       await startContinuousListening()
     } catch (e) {
       setError((e as Error).message)
@@ -479,6 +495,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       const s = await api.pause(session.id)
       setSession(s)
       setSessionStatus('paused')
+      setSessionError('')
       stopContinuousListening()
     } catch (e) {
       setError((e as Error).message)
@@ -491,6 +508,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       const s = await api.resume(session.id)
       setSession(s)
       setSessionStatus('active')
+      setSessionError('')
       await startContinuousListening()
     } catch (e) {
       setError((e as Error).message)
@@ -503,6 +521,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       const s = await api.end(session.id)
       setSession(s)
       setSessionStatus('ended')
+      setSessionError('')
       stopContinuousListening()
       setPendingTxn(null)
     } catch (e) {
@@ -534,8 +553,11 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     <ShopSessionContext.Provider
       value={{
         shop,
+        shopLoading,
+        shopError,
         session,
         sessionStatus,
+        sessionError,
         isListening,
         isProcessing,
         isSpeaking,

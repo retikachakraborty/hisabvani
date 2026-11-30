@@ -13,7 +13,7 @@ import { useShopSession } from '../context/ShopSessionContext'
 
 export function Login() {
   const navigate = useNavigate()
-  const { shop, setLanguage } = useShopSession()
+  const { shop, shopLoading, shopError, refreshShopAndSession, setLanguage } = useShopSession()
 
   const shopkeepers = [
     {
@@ -45,8 +45,9 @@ export function Login() {
     },
   ]
 
-  const [selectedShopkeeper, setSelectedShopkeeper] = useState(shopkeepers[0])
+  const [selectedShopkeeperId, setSelectedShopkeeperId] = useState(shopkeepers[0].id)
   const [pin, setPin] = useState('1234')
+  const selectedShopkeeper = shopkeepers.find(sk => sk.id === selectedShopkeeperId) || shopkeepers[0]
 
   const handleSignIn = () => {
     setLanguage(selectedShopkeeper.primaryLang)
@@ -103,6 +104,8 @@ export function Login() {
 
         {/* Right Column: Shopkeeper Profile Selector Card */}
         <div className="md:col-span-6">
+          {shopLoading && <p className="mb-2 text-center text-xs text-slate-500" role="status">Loading current shop profile…</p>}
+          {shopError && <div className="mb-2"><div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700" role="alert">{shopError}<button onClick={() => { void refreshShopAndSession() }} className="ml-2 underline">Retry</button></div></div>}
           <div className="bg-white border border-teal-100 rounded-3xl p-6 sm:p-8 shadow-xl relative overflow-hidden">
             {/* Top decorative accent */}
             <div className="absolute top-0 left-0 right-0 h-2 bg-gradient-to-r from-teal-600 via-emerald-500 to-teal-700" />
@@ -118,11 +121,11 @@ export function Login() {
             {/* Profile Selection List */}
             <div className="space-y-3 mb-6">
               {shopkeepers.map(sk => {
-                const isSelected = selectedShopkeeper.id === sk.id
+                const isSelected = selectedShopkeeperId === sk.id
                 return (
                   <button
                     key={sk.id}
-                    onClick={() => setSelectedShopkeeper(sk)}
+                    onClick={() => setSelectedShopkeeperId(sk.id)}
                     className={`w-full flex items-center justify-between p-3.5 rounded-2xl border text-left transition ${
                       isSelected
                         ? 'border-teal-600 bg-teal-50/70 shadow-sm ring-1 ring-teal-600'

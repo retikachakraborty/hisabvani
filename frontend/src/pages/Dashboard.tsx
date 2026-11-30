@@ -23,48 +23,44 @@ import type { Dashboard as DashboardData } from '../types/api'
 import { Card, ErrorBox, Loading, money } from '../components/ui'
 import { useShopSession } from '../context/ShopSessionContext'
 import { Logo } from '../components/Logo'
+import { useResource } from '../hooks/useResource'
 
 export function Dashboard() {
-  const [data, setData] = useState<DashboardData | null>(null)
-  const [error, setError] = useState('')
+  const dashboardLoader = useCallback(() => api.dashboard(), [])
+  const { data, error, loading, reload } = useResource<DashboardData>(dashboardLoader, { keepPreviousData: true })
+  const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState(false)
   const { isListening, audioLevel, sessionStatus, startShop, pauseShop, resumeShop, endShop, refreshShopAndSession } = useShopSession()
 
-  const load = useCallback(() => {
-    setError('')
-    api.dashboard()
-      .then(setData)
-      .catch((e: Error) => setError(e.message))
-  }, [])
-
   useEffect(() => {
-    load()
-    const timer = setInterval(load, 15000)
+    const timer = setInterval(() => { void reload() }, 15000)
     return () => clearInterval(timer)
-  }, [load])
+  }, [reload])
 
   async function handleSession(action: 'start' | 'pause' | 'resume' | 'end') {
     setBusy(true)
-    setError('')
+    setActionError('')
     try {
       if (action === 'start') await startShop()
       else if (action === 'pause') await pauseShop()
       else if (action === 'resume') await resumeShop()
       else if (action === 'end') await endShop()
       await refreshShopAndSession()
-      load()
+      void reload()
     } catch (e) {
-      setError((e as Error).message)
+      setActionError((e as Error).message)
     } finally {
       setBusy(false)
     }
   }
 
-  if (error && !data) return <ErrorBox message={error} retry={load} />
+  if (loading && !data) return <Loading />
+  if (error && !data) return <ErrorBox message={error} retry={() => { void reload() }} />
   if (!data) return <Loading />
 
   const isLive = sessionStatus === 'active'
   const isPaused = sessionStatus === 'paused'
+  const isSessionLoading = sessionStatus === 'loading'
 
   // 9 Required Metric Cards
   const financialCards = [
@@ -162,6 +158,8 @@ export function Dashboard() {
                 ? 'bg-red-50 text-red-700 border border-red-200'
                 : isPaused
                 ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                : isSessionLoading
+                ? 'bg-slate-100 text-slate-500 border border-slate-200'
                 : 'bg-slate-100 text-slate-600 border border-slate-200'
             }`}
           >
@@ -186,6 +184,8 @@ export function Dashboard() {
                 <span className="h-2 w-2 rounded-full bg-amber-500"></span>
                 <span>Session Paused</span>
               </>
+            ) : isSessionLoading ? (
+              <><span className="h-2 w-2 animate-pulse rounded-full bg-slate-400"></span><span>Checking Session…</span></>
             ) : (
               <>
                 <span className="h-2 w-2 rounded-full bg-slate-400"></span>
@@ -196,7 +196,7 @@ export function Dashboard() {
         </div>
       </div>
 
-      {error && <ErrorBox message={error} retry={load} />}
+      {(error || actionError) && <ErrorBox message={error || actionError} retry={() => { void reload() }} />}
 
       {/* Main Session Banner with Start/Pause/End Controls */}
       <Card className="overflow-hidden bg-gradient-to-br from-emerald-800 via-emerald-700 to-teal-800 text-white shadow-md">
@@ -207,7 +207,9 @@ export function Dashboard() {
               <span>Voice Bookkeeping Session</span>
             </div>
             <h2 className="mt-1 text-2xl font-bold">
-              {isLive
+              {isSessionLoading
+                ? 'Checking shop session…'
+                : isLive
                 ? 'Shop is open · Hands-free voice assistant listening'
                 : isPaused
                 ? 'Voice listening is currently paused'
@@ -220,7 +222,7 @@ export function Dashboard() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {!isLive && !isPaused && (
+            {!isLive && !isPaused && !isSessionLoading && (
               <button
                 disabled={busy}
                 onClick={() => handleSession('start')}

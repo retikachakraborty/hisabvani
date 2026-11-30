@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import {
   AlertTriangle,
   Calendar,
@@ -24,31 +24,19 @@ import {
 import { api } from '../services/api'
 import type { AnalyticsReport } from '../types/api'
 import { Card, ErrorBox, Loading, input, money } from '../components/ui'
+import { useResource } from '../hooks/useResource'
 
 export function Reports() {
   const [range, setRange] = useState<string>('last_7_days')
   const [startDate, setStartDate] = useState<string>('')
   const [endDate, setEndDate] = useState<string>('')
-  const [report, setReport] = useState<AnalyticsReport | null>(null)
-  const [error, setError] = useState<string>('')
-  const [loading, setLoading] = useState<boolean>(false)
-
-  const load = useCallback(() => {
-    setError('')
-    setLoading(true)
-    api.analyticsReport({
+  const reportLoader = useCallback(() => api.analyticsReport({
       range,
       start_date: range === 'custom' && startDate ? startDate : undefined,
       end_date: range === 'custom' && endDate ? endDate : undefined,
-    })
-      .then(setReport)
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoading(false))
-  }, [range, startDate, endDate])
-
-  useEffect(() => {
-    load()
-  }, [load])
+    }), [range, startDate, endDate])
+  const reportResource = useResource<AnalyticsReport>(reportLoader, { keepPreviousData: true })
+  const { data: report, error, loading, reload } = reportResource
 
   const ranges = [
     { key: 'all_time', label: 'All Time (Total Business)' },
@@ -103,7 +91,7 @@ export function Reports() {
         </div>
       </div>
 
-      {error && <ErrorBox message={error} retry={load} />}
+      {error && <ErrorBox message={error} retry={() => { void reload() }} />}
 
       {/* Date Range Selector Pill Bar */}
       <Card className="p-3">
@@ -149,6 +137,8 @@ export function Reports() {
 
       {loading && !report ? (
         <Loading />
+      ) : error && !report ? (
+        <ErrorBox message={error} retry={() => { void reload() }} />
       ) : report ? (
         <>
           {/* Key Profitability & Flow Cards */}
@@ -412,6 +402,7 @@ export function Reports() {
               </div>
             </Card>
           </div>
+          {loading && <p className="text-center text-xs text-slate-500" role="status">Updating report…</p>}
         </>
       ) : null}
     </div>

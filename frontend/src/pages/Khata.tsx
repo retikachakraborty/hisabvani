@@ -3,96 +3,48 @@ import { BookOpen, Phone, Plus, Search, Truck, Users } from 'lucide-react'
 import { api } from '../services/api'
 import type { Customer, Supplier } from '../types/api'
 import { Card, ErrorBox, Loading, button, input, money } from '../components/ui'
+import { useResource } from '../hooks/useResource'
 
 export function Khata() {
   const [activeTab, setActiveTab] = useState<'customers' | 'suppliers'>('customers')
 
   // Customer State
-  const [customers, setCustomers] = useState<Customer[]>([])
   const [selectedCustId, setSelectedCustId] = useState<number | null>(null)
-  const [custLedger, setCustLedger] = useState<Awaited<ReturnType<typeof api.ledger>> | null>(null)
   const [custQuery, setCustQuery] = useState('')
   const [addingCust, setAddingCust] = useState(false)
   const [newCustName, setNewCustName] = useState('')
   const [newCustPhone, setNewCustPhone] = useState('')
 
   // Supplier State
-  const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [selectedSuppId, setSelectedSuppId] = useState<number | null>(null)
-  const [suppLedger, setSuppLedger] = useState<Awaited<ReturnType<typeof api.supplierLedger>> | null>(null)
   const [suppQuery, setSuppQuery] = useState('')
   const [addingSupp, setAddingSupp] = useState(false)
   const [newSuppName, setNewSuppName] = useState('')
   const [newSuppPhone, setNewSuppPhone] = useState('')
   const [newSuppInfo, setNewSuppInfo] = useState('')
 
-  const [summary, setSummary] = useState<Awaited<ReturnType<typeof api.dashboard>> | null>(null)
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [suppliersLoading, setSuppliersLoading] = useState(true)
 
-  const loadSummary = useCallback(() => {
-    api.dashboard().then(setSummary).catch((e: Error) => setError(e.message))
-  }, [])
-
-  useEffect(() => {
-    loadSummary()
-  }, [loadSummary])
-
-  // Load Customers
-  const loadCustomers = useCallback(() => {
-    api.customers(custQuery)
-      .then(setCustomers)
-      .catch((e: Error) => setError(e.message))
-  }, [custQuery])
-
-  // Load Suppliers
-  const loadSuppliers = useCallback(() => {
-    setSuppliersLoading(true)
-    api.suppliers(suppQuery)
-      .then(setSuppliers)
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setSuppliersLoading(false))
-  }, [suppQuery])
+  const customersResource = useResource<Customer[]>(useCallback(() => api.customers(custQuery), [custQuery]))
+  const suppliersResource = useResource<Supplier[]>(useCallback(() => api.suppliers(suppQuery), [suppQuery]))
+  const summaryResource = useResource(useCallback(() => api.dashboard(), []))
+  const customerLedgerResource = useResource(
+    useCallback(() => selectedCustId ? api.ledger(selectedCustId) : Promise.resolve(null), [selectedCustId]),
+  )
+  const supplierLedgerResource = useResource(
+    useCallback(() => selectedSuppId ? api.supplierLedger(selectedSuppId) : Promise.resolve(null), [selectedSuppId]),
+  )
+  const customers = customersResource.data ?? []
+  const suppliers = suppliersResource.data ?? []
+  const summary = summaryResource.data
+  const custLedger = customerLedgerResource.data
+  const suppLedger = supplierLedgerResource.data
 
   useEffect(() => {
-    // Both ledger summaries are visible in the tab bar on first render.
-    // Fetch them immediately instead of showing a computed zero until a tab click.
-    loadCustomers()
-    loadSuppliers()
-  }, [loadCustomers, loadSuppliers])
-
-  useEffect(() => {
-    const refreshCustomers = () => loadCustomers()
+    const refreshCustomers = () => { void customersResource.reload() }
     window.addEventListener('hisabvani:customers-changed', refreshCustomers)
     return () => window.removeEventListener('hisabvani:customers-changed', refreshCustomers)
-  }, [loadCustomers])
-
-  // Load Customer Ledger
-  useEffect(() => {
-    if (selectedCustId) {
-      setLoading(true)
-      api.ledger(selectedCustId)
-        .then(setCustLedger)
-        .catch((e: Error) => setError(e.message))
-        .finally(() => setLoading(false))
-    } else {
-      setCustLedger(null)
-    }
-  }, [selectedCustId])
-
-  // Load Supplier Ledger
-  useEffect(() => {
-    if (selectedSuppId) {
-      setLoading(true)
-      api.supplierLedger(selectedSuppId)
-        .then(setSuppLedger)
-        .catch((e: Error) => setError(e.message))
-        .finally(() => setLoading(false))
-    } else {
-      setSuppLedger(null)
-    }
-  }, [selectedSuppId])
+  }, [customersResource.reload])
 
   // Add Customer Handler
   async function handleAddCustomer(e: React.FormEvent) {
@@ -103,7 +55,7 @@ export function Khata() {
       setNewCustName('')
       setNewCustPhone('')
       setAddingCust(false)
-      loadCustomers()
+      void customersResource.reload()
       setSelectedCustId(c.id)
     } catch (err) {
       setError((err as Error).message)
@@ -124,7 +76,7 @@ export function Khata() {
       setNewSuppPhone('')
       setNewSuppInfo('')
       setAddingSupp(false)
-      loadSuppliers()
+      void suppliersResource.reload()
       setSelectedSuppId(s.id)
     } catch (err) {
       setError((err as Error).message)
@@ -154,7 +106,7 @@ export function Khata() {
             <Users size={16} />
             <span>Customers (Udhaar)</span>
             <span className="ml-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-800">
-              {money(totalCustomerCredit)}
+              {customersResource.loading ? 'Loading…' : customersResource.error ? 'Unavailable' : money(totalCustomerCredit)}
             </span>
           </button>
           <button
@@ -166,13 +118,17 @@ export function Khata() {
             <Truck size={16} />
             <span>Suppliers (Payable)</span>
             <span className="ml-1 rounded-full bg-blue-100 px-2 py-0.5 text-xs text-blue-800">
-              {suppliersLoading ? 'Loading…' : money(totalSupplierPayable)}
+              {suppliersResource.loading ? 'Loading…' : suppliersResource.error ? 'Unavailable' : money(totalSupplierPayable)}
             </span>
           </button>
         </div>
       </div>
       {/* Today's Financial Health & Business At a Glance */}
-      {summary && (
+      {summaryResource.loading && !summary ? (
+        <div className="grid min-h-[104px] grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5" aria-label="Loading business summary">
+          {Array.from({ length: 5 }, (_, i) => <Card key={i} className="h-[104px] animate-pulse bg-slate-50"><span /></Card>)}
+        </div>
+      ) : summary ? (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           <Card className="border-l-4 border-l-emerald-600 p-3.5">
             <span className="text-xs text-slate-500 font-semibold uppercase tracking-wider">Today's Sales</span>
@@ -197,9 +153,11 @@ export function Khata() {
             <p className="mt-1 text-xl font-bold text-amber-700">{money(summary.supplier_payable)}</p>
           </Card>
         </div>
-      )}
+      ) : <ErrorBox message={summaryResource.error || 'Business summary is unavailable.'} retry={() => { void summaryResource.reload() }} />}
 
       {error && <ErrorBox message={error} />}
+      {customersResource.error && <ErrorBox message={`Customers: ${customersResource.error}`} retry={() => { void customersResource.reload() }} />}
+      {suppliersResource.error && <ErrorBox message={`Suppliers: ${suppliersResource.error}`} retry={() => { void suppliersResource.reload() }} />}
 
       {/* ============================================================== */}
       {/* CUSTOMERS TAB */}
@@ -208,7 +166,7 @@ export function Khata() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-slate-500">
-              Total Customer Receivables: <strong className="text-slate-900">{money(totalCustomerCredit)}</strong>
+              Total Customer Receivables: <strong className="text-slate-900">{customersResource.loading ? 'Loading…' : customersResource.error ? 'Unavailable' : money(totalCustomerCredit)}</strong>
             </p>
             <button
               className={button}
@@ -261,7 +219,7 @@ export function Khata() {
               </div>
 
               <div className="mt-3 divide-y divide-slate-100 max-h-[500px] overflow-y-auto">
-                {customers.map(c => (
+                {customersResource.loading ? <div className="grid min-h-[300px] place-items-center"><Loading /></div> : customersResource.data?.map(c => (
                   <button
                     key={c.id}
                     onClick={() => setSelectedCustId(c.id)}
@@ -283,7 +241,7 @@ export function Khata() {
                     </b>
                   </button>
                 ))}
-                {!customers.length && (
+                {customersResource.data?.length === 0 && (
                   <p className="p-8 text-center text-sm text-slate-400">No customers found.</p>
                 )}
               </div>
@@ -291,8 +249,14 @@ export function Khata() {
 
             {/* Customer Ledger Details */}
             <Card className="lg:col-span-3">
-              {loading ? (
+              {!selectedCustId ? (
+                <div className="grid min-h-[300px] place-items-center text-center text-sm text-slate-500">
+                  <div><BookOpen size={36} className="mx-auto mb-2 text-slate-300" />Select a customer from the left to view their full credit and payment ledger.</div>
+                </div>
+              ) : customerLedgerResource.loading ? (
                 <Loading />
+              ) : customerLedgerResource.error ? (
+                <ErrorBox message={customerLedgerResource.error} retry={() => { void customerLedgerResource.reload() }} />
               ) : custLedger ? (
                 <>
                   <div className="flex flex-wrap items-center justify-between border-b border-slate-100 pb-4">
@@ -379,7 +343,7 @@ export function Khata() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-slate-500">
-              Total Payable to Wholesalers / Suppliers: <strong className="text-slate-900">{suppliersLoading ? 'Loading…' : money(totalSupplierPayable)}</strong>
+              Total Payable to Wholesalers / Suppliers: <strong className="text-slate-900">{suppliersResource.loading ? 'Loading…' : suppliersResource.error ? 'Unavailable' : money(totalSupplierPayable)}</strong>
             </p>
             <button
               className={button}
@@ -438,7 +402,7 @@ export function Khata() {
               </div>
 
               <div className="mt-3 divide-y divide-slate-100 max-h-[500px] overflow-y-auto">
-                {suppliers.map(s => (
+                {suppliersResource.loading ? <div className="grid min-h-[300px] place-items-center"><Loading /></div> : suppliersResource.data?.map(s => (
                   <button
                     key={s.id}
                     onClick={() => setSelectedSuppId(s.id)}
@@ -462,7 +426,7 @@ export function Khata() {
                     </b>
                   </button>
                 ))}
-                {!suppliers.length && (
+                {suppliersResource.data?.length === 0 && (
                   <p className="p-8 text-center text-sm text-slate-400">No suppliers found.</p>
                 )}
               </div>
@@ -470,8 +434,14 @@ export function Khata() {
 
             {/* Supplier Ledger Details */}
             <Card className="lg:col-span-3">
-              {loading ? (
+              {!selectedSuppId ? (
+                <div className="grid min-h-[300px] place-items-center text-center text-sm text-slate-500">
+                  <div><BookOpen size={36} className="mx-auto mb-2 text-slate-300" />Select a supplier to view their payable ledger.</div>
+                </div>
+              ) : supplierLedgerResource.loading ? (
                 <Loading />
+              ) : supplierLedgerResource.error ? (
+                <ErrorBox message={supplierLedgerResource.error} retry={() => { void supplierLedgerResource.reload() }} />
               ) : suppLedger ? (
                 <>
                   <div className="flex flex-wrap items-center justify-between border-b border-slate-100 pb-4">

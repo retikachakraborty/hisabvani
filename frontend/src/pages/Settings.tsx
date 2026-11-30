@@ -3,18 +3,18 @@ import { Volume2, AlertTriangle, Store, ShieldCheck, Check } from 'lucide-react'
 import { api } from '../services/api'
 import { Card, ErrorBox, Loading, button, input } from '../components/ui'
 import type { Shop } from '../types/api'
+import { useShopSession } from '../context/ShopSessionContext'
 
 export function Settings() {
   const [shop, setShop] = useState<Shop | null>(null)
+  const { shop: sharedShop, shopLoading, shopError, refreshShopAndSession } = useShopSession()
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
 
   useEffect(() => {
-    api.shop()
-      .then(setShop)
-      .catch((e: Error) => setError(e.message))
-  }, [])
+    if (sharedShop) setShop(sharedShop)
+  }, [sharedShop])
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
@@ -29,6 +29,7 @@ export function Settings() {
         spoken_confirmations: shop.spoken_confirmations,
       })
       setShop(updated)
+      await refreshShopAndSession()
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } catch (err) {
@@ -38,7 +39,8 @@ export function Settings() {
     }
   }
 
-  if (!shop) return <Loading />
+  if (!shop && shopLoading) return <Loading />
+  if (!shop) return <ErrorBox message={shopError || 'Shop settings could not be loaded.'} retry={() => { void refreshShopAndSession() }} />
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">

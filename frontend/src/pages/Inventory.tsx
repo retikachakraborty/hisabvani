@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -14,9 +14,9 @@ import {
 import { api } from '../services/api'
 import type { Product, Transaction } from '../types/api'
 import { Card, ErrorBox, Loading, button, input, money } from '../components/ui'
+import { useResource } from '../hooks/useResource'
 
 export function Inventory() {
-  const [products, setProducts] = useState<Product[] | null>(null)
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
   const [lowStockOnly, setLowStockOnly] = useState(false)
@@ -52,19 +52,13 @@ export function Inventory() {
 
   // Stock History Modal
   const [historyProduct, setHistoryProduct] = useState<Product | null>(null)
-  const [historyTxns, setHistoryTxns] = useState<Transaction[]>([])
-  const [loadingHistory, setLoadingHistory] = useState(false)
-
-  const load = useCallback(() => {
-    setError('')
-    api.products(lowStockOnly)
-      .then(setProducts)
-      .catch((e: Error) => setError(e.message))
-  }, [lowStockOnly])
-
-  useEffect(() => {
-    load()
-  }, [load])
+  const productsResource = useResource(useCallback(() => api.products(lowStockOnly), [lowStockOnly]))
+  const historyResource = useResource(
+    useCallback(() => historyProduct ? api.productStockHistory(historyProduct.id) : Promise.resolve([] as Transaction[]), [historyProduct?.id]),
+  )
+  const products = productsResource.data
+  const historyTxns = historyResource.data ?? []
+  const load = productsResource.reload
 
   // Open Edit Modal
   function handleStartEdit(p: Product) {
@@ -145,15 +139,6 @@ export function Inventory() {
   // View Stock History
   async function handleViewHistory(p: Product) {
     setHistoryProduct(p)
-    setLoadingHistory(true)
-    try {
-      const txns = await api.productStockHistory(p.id)
-      setHistoryTxns(txns)
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setLoadingHistory(false)
-    }
   }
 
   // Submit Add Product
@@ -205,7 +190,7 @@ export function Inventory() {
           <p className="text-sm font-medium text-emerald-700">Live Inventory & Stock Register</p>
           <h1 className="text-2xl font-bold tracking-tight">Stock Management</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Total Inventory Valuation: <strong className="text-slate-900">{money(totalValuation)}</strong>
+            Total Inventory Valuation: <strong className="text-slate-900">{productsResource.loading ? 'Loading…' : productsResource.error ? 'Unavailable' : money(totalValuation)}</strong>
           </p>
         </div>
 
@@ -219,7 +204,7 @@ export function Inventory() {
             }`}
           >
             <AlertTriangle size={15} />
-            <span>Low Stock ({lowStockCount})</span>
+            <span>Low Stock ({productsResource.loading ? '…' : productsResource.error ? '—' : lowStockCount})</span>
           </button>
 
           <button onClick={() => setOpenAdd(!openAdd)} className={button}>
@@ -228,7 +213,8 @@ export function Inventory() {
         </div>
       </div>
 
-      {error && <ErrorBox message={error} retry={load} />}
+      {error && <ErrorBox message={error} retry={() => { void load() }} />}
+      {productsResource.error && <ErrorBox message={productsResource.error} retry={() => { void load() }} />}
 
       {/* Add Product Drawer/Card */}
       {openAdd && (
@@ -489,8 +475,10 @@ export function Inventory() {
             </div>
 
             <div className="mt-3 flex-1 overflow-y-auto divide-y divide-slate-100">
-              {loadingHistory ? (
+              {historyResource.loading ? (
                 <Loading />
+              ) : historyResource.error ? (
+                <ErrorBox message={historyResource.error} retry={() => { void historyResource.reload() }} />
               ) : historyTxns.length ? (
                 historyTxns.map(t => {
                   const item = t.items.find(i => i.product_id === historyProduct.id)
@@ -530,9 +518,9 @@ export function Inventory() {
       )}
 
       {/* Product Table */}
-      {!products ? (
+      {productsResource.loading ? (
         <Loading />
-      ) : (
+      ) : products ? (
         <Card className="overflow-x-auto p-0">
           <div className="p-3 border-b border-slate-100 flex items-center justify-between">
             <div className="relative w-72">
@@ -635,7 +623,7 @@ export function Inventory() {
             </tbody>
           </table>
         </Card>
-      )}
+      ) : <ErrorBox message={productsResource.error || 'Inventory could not be loaded.'} retry={() => { void load() }} />}
     </div>
   )
 }
