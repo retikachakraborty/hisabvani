@@ -7,6 +7,7 @@ export interface ResourceState<T> {
 
 export type ResourceAction<T> =
   | { type: 'start'; requestId: number; keepData?: boolean }
+  | { type: 'idle'; requestId: number }
   | { type: 'success'; requestId: number; data: T }
   | { type: 'failure'; requestId: number; error: string }
 

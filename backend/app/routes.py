@@ -43,16 +43,17 @@ from .services.accounting import (
     create_transaction,
     current_session,
     customer_balance,
+    customer_balances_for_shop,
     get_or_create_shop,
     get_transaction,
     reject_transaction,
     serialize_transaction,
     supplier_balance,
-    total_supplier_payable,
+    supplier_balances_for_shop,
     update_transaction,
 )
 from .services.groq import groq_service
-from .services.reports import analytics_report, daily_report, export_excel, export_pdf
+from .services.reports import analytics_report, daily_report, export_excel, export_pdf, khata_summary
 from .services.seed import seed_demo_data
 from .services.voice import handle_conversational_turn
 
@@ -75,7 +76,7 @@ def dashboard(db: Session = Depends(get_db), current=Depends(shop)):
         db.scalars(
             select(Transaction)
             .where(Transaction.shop_id == current.id, Transaction.status == TransactionStatus.confirmed)
-            .options(selectinload(Transaction.items), selectinload(Transaction.customer), selectinload(Transaction.supplier))
+            .options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.customer), selectinload(Transaction.supplier))
             .order_by(Transaction.created_at.desc())
             .limit(10)
         )
@@ -84,12 +85,12 @@ def dashboard(db: Session = Depends(get_db), current=Depends(shop)):
         db.scalars(
             select(Transaction)
             .where(Transaction.shop_id == current.id, Transaction.status == TransactionStatus.pending)
-            .options(selectinload(Transaction.items), selectinload(Transaction.customer), selectinload(Transaction.supplier))
+            .options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.customer), selectinload(Transaction.supplier))
             .order_by(Transaction.created_at.desc())
             .limit(5)
         )
     )
-    supp_payable = total_supplier_payable(db, current.id)
+    supp_payable = sum((supplier["payable_balance"] for supplier in report["payable_suppliers"]), start=0)
     return {
         "shop": current,
         "session": current_session(db, current.id),
@@ -156,9 +157,15 @@ def get_current_session(db: Session = Depends(get_db), current=Depends(shop)): r
 
 @router.get("/customers", response_model=list[CustomerOut])
 def customers(q: str | None = None, db: Session = Depends(get_db), current=Depends(shop)):
-    query = select(Customer).where(Customer.shop_id == current.id)
-    if q: query = query.where(Customer.name.ilike(f"%{q}%"))
-    return [{**CustomerOut.model_validate(c).model_dump(), "outstanding_balance": customer_balance(db, c.id)} for c in db.scalars(query.order_by(Customer.name))]
+    return [
+        {**CustomerOut.model_validate(customer).model_dump(), "outstanding_balance": balance}
+        for customer, balance in customer_balances_for_shop(db, current.id, q)
+    ]
+
+
+@router.get("/khata/summary")
+def khata_financial_summary(db: Session = Depends(get_db), current=Depends(shop)):
+    return khata_summary(db, current.id)
 
 @router.post("/customers", response_model=CustomerOut, status_code=201)
 def add_customer(data: CustomerInput, db: Session = Depends(get_db), current=Depends(shop)):
@@ -180,7 +187,7 @@ def edit_customer(customer_id: int, data: CustomerInput, db: Session = Depends(g
 def ledger(customer_id: int, db: Session = Depends(get_db), current=Depends(shop)):
     item = db.scalar(select(Customer).where(Customer.id == customer_id, Customer.shop_id == current.id))
     if not item: raise HTTPException(404, "Customer not found")
-    txns = list(db.scalars(select(Transaction).where(Transaction.customer_id == customer_id, Transaction.status == TransactionStatus.confirmed).options(selectinload(Transaction.items), selectinload(Transaction.customer)).order_by(Transaction.created_at.desc())))
+    txns = list(db.scalars(select(Transaction).where(Transaction.customer_id == customer_id, Transaction.status == TransactionStatus.confirmed).options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.customer)).order_by(Transaction.created_at.desc())))
     purchases = sum((t.amount or 0 for t in txns if t.type == TransactionType.sale), start=0); repayments = sum((t.amount or 0 for t in txns if t.type == TransactionType.payment), start=0)
     return {"customer": {**CustomerOut.model_validate(item).model_dump(), "outstanding_balance": customer_balance(db, item.id)}, "total_purchases": purchases, "credit_given": sum((t.amount or 0 for t in txns if t.type == TransactionType.sale and t.payment_method == "credit"), start=0), "payments_received": repayments, "remaining_balance": customer_balance(db, item.id), "transactions": [out(t) for t in txns]}
 
@@ -190,9 +197,10 @@ def ledger(customer_id: int, db: Session = Depends(get_db), current=Depends(shop
 # -------------------------------------------------------------
 @router.get("/suppliers", response_model=list[SupplierOut])
 def suppliers(q: str | None = None, db: Session = Depends(get_db), current=Depends(shop)):
-    query = select(Supplier).where(Supplier.shop_id == current.id)
-    if q: query = query.where(Supplier.name.ilike(f"%{q}%"))
-    return [{**SupplierOut.model_validate(s).model_dump(), "payable_balance": supplier_balance(db, s.id)} for s in db.scalars(query.order_by(Supplier.name))]
+    return [
+        {**SupplierOut.model_validate(supplier).model_dump(), "payable_balance": balance}
+        for supplier, balance in supplier_balances_for_shop(db, current.id, q)
+    ]
 
 @router.post("/suppliers", response_model=SupplierOut, status_code=201)
 def add_supplier(data: SupplierInput, db: Session = Depends(get_db), current=Depends(shop)):
@@ -226,7 +234,7 @@ def supplier_ledger(supplier_id: int, db: Session = Depends(get_db), current=Dep
         db.scalars(
             select(Transaction)
             .where(Transaction.supplier_id == supplier_id, Transaction.status == TransactionStatus.confirmed)
-            .options(selectinload(Transaction.items), selectinload(Transaction.supplier))
+            .options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.supplier))
             .order_by(Transaction.created_at.desc())
         )
     )
@@ -268,18 +276,18 @@ def delete_product(product_id: int, db: Session = Depends(get_db), current=Depen
 def product_history(product_id: int, db: Session = Depends(get_db), current=Depends(shop)):
     product = db.scalar(select(Product).where(Product.id == product_id, Product.shop_id == current.id))
     if not product: raise HTTPException(404, "Product not found")
-    txns = db.scalars(select(Transaction).join(TransactionItem).where(Transaction.status == TransactionStatus.confirmed, TransactionItem.product_id == product_id).options(selectinload(Transaction.items), selectinload(Transaction.customer)).order_by(Transaction.created_at.desc()))
+    txns = db.scalars(select(Transaction).join(TransactionItem).where(Transaction.status == TransactionStatus.confirmed, TransactionItem.product_id == product_id).options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.customer)).order_by(Transaction.created_at.desc()))
     return [out(t) for t in txns]
 
 
 @router.get("/transactions", response_model=list[TransactionOut])
 def transactions(status: TransactionStatus | None = None, db: Session = Depends(get_db), current=Depends(shop)):
-    query = select(Transaction).where(Transaction.shop_id == current.id).options(selectinload(Transaction.items), selectinload(Transaction.customer), selectinload(Transaction.supplier)).order_by(Transaction.created_at.desc())
+    query = select(Transaction).where(Transaction.shop_id == current.id).options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.customer), selectinload(Transaction.supplier)).order_by(Transaction.created_at.desc())
     if status: query = query.where(Transaction.status == status)
     return [out(t) for t in db.scalars(query)]
 @router.get("/transactions/pending", response_model=list[TransactionOut])
 def pending_transactions(db: Session = Depends(get_db), current=Depends(shop)):
-    return [out(t) for t in db.scalars(select(Transaction).where(Transaction.shop_id == current.id, Transaction.status == TransactionStatus.pending).options(selectinload(Transaction.items), selectinload(Transaction.customer), selectinload(Transaction.supplier)).order_by(Transaction.created_at.desc()))]
+    return [out(t) for t in db.scalars(select(Transaction).where(Transaction.shop_id == current.id, Transaction.status == TransactionStatus.pending).options(selectinload(Transaction.items).selectinload(TransactionItem.product), selectinload(Transaction.customer), selectinload(Transaction.supplier)).order_by(Transaction.created_at.desc()))]
 @router.post("/transactions", response_model=TransactionOut, status_code=201)
 def add_transaction(data: TransactionInput, db: Session = Depends(get_db), current=Depends(shop)): return out(create_transaction(db, current, data))
 @router.patch("/transactions/{transaction_id}", response_model=TransactionOut)

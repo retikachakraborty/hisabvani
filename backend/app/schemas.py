@@ -119,6 +119,7 @@ class TransactionUpdate(BaseModel):
 class TransactionItemOut(ORMModel):
     id: int
     product_id: int | None
+    product_name: str | None = None
     quantity: Decimal | None
     unit_price: Decimal | None
     adjustment_direction: StockAdjustmentDirection | None

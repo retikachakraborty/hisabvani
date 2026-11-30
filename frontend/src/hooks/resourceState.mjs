@@ -15,6 +15,9 @@ export function resourceReducer(state, action) {
       requestId: action.requestId,
     }
   }
+  if (action.type === 'idle') {
+    return { ...state, loading: false, requestId: action.requestId }
+  }
   if (action.requestId !== state.requestId) return state
   if (action.type === 'success') {
     return { data: action.data, loading: false, error: '', requestId: action.requestId }

@@ -21,19 +21,16 @@ export function Pending() {
   })
 
   const itemsResource = useResource(useCallback(() => api.pendingTransactions(), []))
-  const customersResource = useResource(useCallback(() => api.customers(), []))
-  const productsResource = useResource(useCallback(() => api.products(), []))
-  const suppliersResource = useResource(useCallback(() => api.suppliers(), []))
+  const customersResource = useResource(useCallback(() => api.customers(), []), { enabled: showForm })
+  const productsResource = useResource(useCallback(() => api.products(), []), { enabled: showForm })
+  const suppliersResource = useResource(useCallback(() => api.suppliers(), []), { enabled: showForm })
   const items = itemsResource.data
   const customers = customersResource.data ?? []
   const products = productsResource.data ?? []
   const suppliers = suppliersResource.data ?? []
   const load = useCallback(() => {
     void itemsResource.reload()
-    void customersResource.reload()
-    void productsResource.reload()
-    void suppliersResource.reload()
-  }, [itemsResource.reload, customersResource.reload, productsResource.reload, suppliersResource.reload])
+  }, [itemsResource.reload])
 
   async function act(id: number, action: 'confirm' | 'reject') {
     setError('')
@@ -111,9 +108,9 @@ export function Pending() {
 
       {error && <ErrorBox message={error} retry={load} />}
       {itemsResource.error && <ErrorBox message={`Pending entries: ${itemsResource.error}`} retry={() => { void itemsResource.reload() }} />}
-      {customersResource.error && <ErrorBox message={`Customers: ${customersResource.error}`} retry={() => { void customersResource.reload() }} />}
-      {productsResource.error && <ErrorBox message={`Products: ${productsResource.error}`} retry={() => { void productsResource.reload() }} />}
-      {suppliersResource.error && <ErrorBox message={`Suppliers: ${suppliersResource.error}`} retry={() => { void suppliersResource.reload() }} />}
+      {showForm && customersResource.error && <ErrorBox message={`Customers: ${customersResource.error}`} retry={() => { void customersResource.reload() }} />}
+      {showForm && productsResource.error && <ErrorBox message={`Products: ${productsResource.error}`} retry={() => { void productsResource.reload() }} />}
+      {showForm && suppliersResource.error && <ErrorBox message={`Suppliers: ${suppliersResource.error}`} retry={() => { void suppliersResource.reload() }} />}
 
       {showForm && (
         <Card>

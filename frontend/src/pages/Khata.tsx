@@ -26,8 +26,11 @@ export function Khata() {
   const [error, setError] = useState('')
 
   const customersResource = useResource<Customer[]>(useCallback(() => api.customers(custQuery), [custQuery]))
-  const suppliersResource = useResource<Supplier[]>(useCallback(() => api.suppliers(suppQuery), [suppQuery]))
-  const summaryResource = useResource(useCallback(() => api.dashboard(), []))
+  const suppliersResource = useResource<Supplier[]>(
+    useCallback(() => api.suppliers(suppQuery), [suppQuery]),
+    { enabled: activeTab === 'suppliers' },
+  )
+  const summaryResource = useResource(useCallback(() => api.khataSummary(), []))
   const customerLedgerResource = useResource(
     useCallback(() => selectedCustId ? api.ledger(selectedCustId) : Promise.resolve(null), [selectedCustId]),
   )
@@ -118,7 +121,7 @@ export function Khata() {
             <Truck size={16} />
             <span>Suppliers (Payable)</span>
             <span className="ml-1 rounded-full bg-blue-100 px-2 py-0.5 text-xs text-blue-800">
-              {suppliersResource.loading ? 'Loading…' : suppliersResource.error ? 'Unavailable' : money(totalSupplierPayable)}
+              {suppliersResource.loading ? 'Loading…' : suppliersResource.error ? 'Unavailable' : suppliersResource.data === undefined ? 'Open tab' : money(totalSupplierPayable)}
             </span>
           </button>
         </div>
@@ -157,7 +160,7 @@ export function Khata() {
 
       {error && <ErrorBox message={error} />}
       {customersResource.error && <ErrorBox message={`Customers: ${customersResource.error}`} retry={() => { void customersResource.reload() }} />}
-      {suppliersResource.error && <ErrorBox message={`Suppliers: ${suppliersResource.error}`} retry={() => { void suppliersResource.reload() }} />}
+      {activeTab === 'suppliers' && suppliersResource.error && <ErrorBox message={`Suppliers: ${suppliersResource.error}`} retry={() => { void suppliersResource.reload() }} />}
 
       {/* ============================================================== */}
       {/* CUSTOMERS TAB */}

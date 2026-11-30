@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import {
   AlertCircle,
   ArrowDownRight,
@@ -31,11 +31,6 @@ export function Dashboard() {
   const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState(false)
   const { isListening, audioLevel, sessionStatus, startShop, pauseShop, resumeShop, endShop, refreshShopAndSession } = useShopSession()
-
-  useEffect(() => {
-    const timer = setInterval(() => { void reload() }, 15000)
-    return () => clearInterval(timer)
-  }, [reload])
 
   async function handleSession(action: 'start' | 'pause' | 'resume' | 'end') {
     setBusy(true)

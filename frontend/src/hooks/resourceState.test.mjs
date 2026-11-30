@@ -8,6 +8,12 @@ test('resource starts loading without treating missing data as empty', () => {
   assert.equal(initialResourceState.error, '')
 })
 
+test('disabled resources stay idle until enabled', () => {
+  const idle = resourceReducer(initialResourceState, { type: 'idle', requestId: 1 })
+  assert.equal(idle.loading, false)
+  assert.equal(idle.data, undefined)
+})
+
 test('successful resource data is stored and loading ends', async () => {
   let state = initialResourceState
   await runResourceRequest({

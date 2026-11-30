@@ -7,11 +7,11 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from ..models import Customer, Product, Shop, Supplier, Transaction, TransactionItem, TransactionStatus, TransactionType
-from .accounting import customer_balance, supplier_balance
+from ..models import Product, Shop, Transaction, TransactionItem, TransactionStatus, TransactionType
+from .accounting import customer_balances_for_shop, supplier_balances_for_shop
 
 
 def resolve_date_range(range_type: str | None, start_d: date | None, end_d: date | None) -> tuple[date, date, str]:
@@ -122,14 +122,14 @@ def daily_report(db: Session, shop_id: int, day: date | None = None) -> dict:
 
     # Customer balances
     cust_balances = [
-        {"customer_id": c.id, "name": c.name, "outstanding_balance": customer_balance(db, c.id)}
-        for c in db.scalars(select(Customer).where(Customer.shop_id == shop_id))
+        {"customer_id": customer.id, "name": customer.name, "outstanding_balance": balance}
+        for customer, balance in customer_balances_for_shop(db, shop_id)
     ]
 
     # Supplier balances
     supp_balances = [
-        {"supplier_id": s.id, "name": s.name, "payable_balance": supplier_balance(db, s.id)}
-        for s in db.scalars(select(Supplier).where(Supplier.shop_id == shop_id))
+        {"supplier_id": supplier.id, "name": supplier.name, "payable_balance": balance}
+        for supplier, balance in supplier_balances_for_shop(db, shop_id)
     ]
 
     return {
@@ -160,6 +160,32 @@ def daily_report(db: Session, shop_id: int, day: date | None = None) -> dict:
         ) or 0,
         "outstanding_customers": [item for item in cust_balances if item["outstanding_balance"] != 0],
         "payable_suppliers": [item for item in supp_balances if item["payable_balance"] != 0],
+    }
+
+
+def khata_summary(db: Session, shop_id: int) -> dict:
+    """Return only the fresh financial figures shown above the Khata lists."""
+    target = datetime.utcnow().date()
+    start = datetime.combine(target, time.min)
+    end = datetime.combine(target, time.max)
+    totals = db.execute(
+        select(Transaction.type, func.coalesce(func.sum(Transaction.amount), 0))
+        .where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.type.in_((TransactionType.sale, TransactionType.expense)),
+            Transaction.created_at.between(start, end),
+        )
+        .group_by(Transaction.type)
+    ).all()
+    totals_by_type = {txn_type: Decimal(amount or 0) for txn_type, amount in totals}
+    _, gross_profit, _ = calculate_cogs_and_profit(db, shop_id, start, end)
+    return {
+        "today_sales": totals_by_type.get(TransactionType.sale, Decimal("0")),
+        "today_gross_profit": gross_profit,
+        "today_net_profit": gross_profit - totals_by_type.get(TransactionType.expense, Decimal("0")),
+        "outstanding_credit": sum((balance for _, balance in customer_balances_for_shop(db, shop_id)), start=Decimal("0")),
+        "supplier_payable": sum((balance for _, balance in supplier_balances_for_shop(db, shop_id)), start=Decimal("0")),
     }
 
 
@@ -236,52 +262,68 @@ def analytics_report(
 
     # Time series day-by-day filling
     delta = (end_date - start_date).days
+    daily_totals = db.execute(
+        select(
+            func.date(Transaction.created_at).label("day"),
+            Transaction.type,
+            func.coalesce(func.sum(Transaction.amount), 0),
+        )
+        .where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.type.in_((TransactionType.sale, TransactionType.purchase, TransactionType.expense)),
+            Transaction.created_at.between(start_dt, end_dt),
+        )
+        .group_by(func.date(Transaction.created_at), Transaction.type)
+    ).all()
+    totals_by_day: dict[str, dict[TransactionType, Decimal]] = {}
+    for day_value, txn_type, amount in daily_totals:
+        totals_by_day.setdefault(str(day_value), {})[txn_type] = Decimal(amount or 0)
+
+    daily_cogs_rows = db.execute(
+        select(
+            func.date(Transaction.created_at).label("day"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(Product.cost_price.is_not(None), TransactionItem.quantity.is_not(None)),
+                            Product.cost_price * TransactionItem.quantity,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        )
+        .outerjoin(TransactionItem, TransactionItem.transaction_id == Transaction.id)
+        .outerjoin(Product, Product.id == TransactionItem.product_id)
+        .where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.type == TransactionType.sale,
+            Transaction.created_at.between(start_dt, end_dt),
+        )
+        .group_by(func.date(Transaction.created_at))
+    ).all()
+    cogs_by_day = {str(day_value): Decimal(cogs or 0) for day_value, cogs in daily_cogs_rows}
+
     time_series = []
     for i in range(delta + 1):
         cur_d = start_date + timedelta(days=i)
-        cur_start = datetime.combine(cur_d, time.min)
-        cur_end = datetime.combine(cur_d, time.max)
-
-        d_sales = Decimal(
-            db.scalar(
-                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-                    Transaction.shop_id == shop_id,
-                    Transaction.status == TransactionStatus.confirmed,
-                    Transaction.type == TransactionType.sale,
-                    Transaction.created_at.between(cur_start, cur_end),
-                )
-            ) or 0
-        )
-        d_purchases = Decimal(
-            db.scalar(
-                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-                    Transaction.shop_id == shop_id,
-                    Transaction.status == TransactionStatus.confirmed,
-                    Transaction.type == TransactionType.purchase,
-                    Transaction.created_at.between(cur_start, cur_end),
-                )
-            ) or 0
-        )
-        d_expenses = Decimal(
-            db.scalar(
-                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-                    Transaction.shop_id == shop_id,
-                    Transaction.status == TransactionStatus.confirmed,
-                    Transaction.type == TransactionType.expense,
-                    Transaction.created_at.between(cur_start, cur_end),
-                )
-            ) or 0
-        )
-        _, d_gross, _ = calculate_cogs_and_profit(db, shop_id, cur_start, cur_end)
-        d_net = d_gross - d_expenses
-
+        day_key = cur_d.strftime("%Y-%m-%d")
+        daily = totals_by_day.get(day_key, {})
+        d_sales = daily.get(TransactionType.sale, Decimal("0"))
+        d_purchases = daily.get(TransactionType.purchase, Decimal("0"))
+        d_expenses = daily.get(TransactionType.expense, Decimal("0"))
+        d_gross = d_sales - cogs_by_day.get(day_key, Decimal("0"))
         time_series.append({
-            "date": cur_d.strftime("%Y-%m-%d"),
+            "date": day_key,
             "sales": d_sales,
             "purchases": d_purchases,
             "expenses": d_expenses,
             "gross_profit": d_gross,
-            "net_profit": d_net,
+            "net_profit": d_gross - d_expenses,
         })
 
     # Inventory Valuation & Low Stock
@@ -305,15 +347,15 @@ def analytics_report(
 
     # Customers with outstanding balances
     cust_balances = [
-        {"customer_id": c.id, "name": c.name, "phone": c.phone, "outstanding_balance": customer_balance(db, c.id)}
-        for c in db.scalars(select(Customer).where(Customer.shop_id == shop_id))
+        {"customer_id": customer.id, "name": customer.name, "phone": customer.phone, "outstanding_balance": balance}
+        for customer, balance in customer_balances_for_shop(db, shop_id)
     ]
     outstanding_customers = [c for c in cust_balances if c["outstanding_balance"] != 0]
 
     # Suppliers with payable balances
     supp_balances = [
-        {"supplier_id": s.id, "name": s.name, "phone": s.phone, "payable_balance": supplier_balance(db, s.id)}
-        for s in db.scalars(select(Supplier).where(Supplier.shop_id == shop_id))
+        {"supplier_id": supplier.id, "name": supplier.name, "phone": supplier.phone, "payable_balance": balance}
+        for supplier, balance in supplier_balances_for_shop(db, shop_id)
     ]
     payable_suppliers = [s for s in supp_balances if s["payable_balance"] != 0]
 

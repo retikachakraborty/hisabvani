@@ -1,4 +1,5 @@
 import os
+from sqlalchemy import event
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
@@ -28,6 +29,18 @@ def test_health_and_session_lifecycle():
         assert test.post(f"/api/sessions/{started['id']}/end").json()['status'] == 'ended'
 
 
+def test_dashboard_uses_fresh_summary_balances():
+    with client() as test:
+        supplier = test.post('/api/suppliers', json={'name': 'Kishan'}).json()
+        purchase = test.post('/api/transactions', json={
+            'type': 'purchase', 'amount': 125, 'payment_method': 'credit', 'supplier_id': supplier['id'],
+        }).json()
+        test.post(f"/api/transactions/{purchase['id']}/confirm")
+        dashboard = test.get('/api/dashboard')
+        assert dashboard.status_code == 200
+        assert float(dashboard.json()['supplier_payable']) == 125
+
+
 def test_credit_repayment_inventory_and_reports():
     with client() as test:
         customer = test.post('/api/customers', json={'name': 'Ramesh'}).json()
@@ -44,8 +57,59 @@ def test_credit_repayment_inventory_and_reports():
         assert test.post(f"/api/transactions/{rejected['id']}/reject").json()['status'] == 'rejected'
         report = test.get('/api/reports/daily').json()
         assert float(report['total_sales']) == 500
+        analytics = test.get('/api/reports/analytics?range=today').json()
+        assert float(analytics['time_series'][-1]['gross_profit']) == 430
+        khata_summary = test.get('/api/khata/summary').json()
+        assert float(khata_summary['today_sales']) == 500
+        assert float(khata_summary['today_gross_profit']) == 430
+        assert float(khata_summary['today_net_profit']) == 430
+        assert float(khata_summary['outstanding_credit']) == 300
         assert test.get('/api/reports/export/excel').headers['content-type'].startswith('application/vnd.openxmlformats')
         assert test.get('/api/reports/export/pdf').headers['content-type'].startswith('application/pdf')
+
+
+def test_party_list_balances_are_aggregated_in_constant_queries():
+    with client() as test:
+        customer = test.post('/api/customers', json={'name': 'Ramesh'}).json()
+        supplier = test.post('/api/suppliers', json={'name': 'Kishan'}).json()
+        sale = test.post('/api/transactions', json={
+            'type': 'sale', 'amount': 500, 'payment_method': 'credit', 'customer_id': customer['id'],
+        }).json()
+        test.post(f"/api/transactions/{sale['id']}/confirm")
+        payment = test.post('/api/transactions', json={
+            'type': 'payment', 'amount': 200, 'payment_method': 'cash', 'customer_id': customer['id'],
+        }).json()
+        test.post(f"/api/transactions/{payment['id']}/confirm")
+        purchase = test.post('/api/transactions', json={
+            'type': 'purchase', 'amount': 900, 'payment_method': 'credit', 'supplier_id': supplier['id'],
+        }).json()
+        test.post(f"/api/transactions/{purchase['id']}/confirm")
+        supplier_payment = test.post('/api/transactions', json={
+            'type': 'payment', 'amount': 400, 'payment_method': 'cash', 'supplier_id': supplier['id'],
+        }).json()
+        test.post(f"/api/transactions/{supplier_payment['id']}/confirm")
+
+        query_counts = {'count': 0}
+
+        def count_query(*_args):
+            query_counts['count'] += 1
+
+        event.listen(engine, 'before_cursor_execute', count_query)
+        try:
+            customers = test.get('/api/customers').json()
+        finally:
+            event.remove(engine, 'before_cursor_execute', count_query)
+        assert query_counts['count'] == 2  # shop lookup + one aggregate customer query
+        assert float(customers[0]['outstanding_balance']) == 300
+
+        query_counts['count'] = 0
+        event.listen(engine, 'before_cursor_execute', count_query)
+        try:
+            suppliers = test.get('/api/suppliers').json()
+        finally:
+            event.remove(engine, 'before_cursor_execute', count_query)
+        assert query_counts['count'] == 2  # shop lookup + one aggregate supplier query
+        assert float(suppliers[0]['payable_balance']) == 500
 
 
 def test_invalid_incomplete_transaction_needs_clarification():
@@ -116,6 +180,8 @@ def test_analytics_and_stock_history():
             'type': 'stock_adjustment',
             'items': [{'product_id': prod['id'], 'quantity': 2, 'adjustment_direction': 'decrease'}]
         }).json()
+        assert adj['items'][0]['product_name'] == 'Sugar'
+        assert test.get('/api/transactions/pending').json()[0]['items'][0]['product_name'] == 'Sugar'
         test.post(f"/api/transactions/{adj['id']}/confirm")
 
         history = test.get(f"/api/products/{prod['id']}/stock-history").json()

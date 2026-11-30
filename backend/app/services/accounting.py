@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..models import (
@@ -75,10 +75,91 @@ def supplier_balance(db: Session, supplier_id: int) -> Decimal:
     return Decimal(credit_purchases) - Decimal(payments)
 
 
+def customer_balances_for_shop(db: Session, shop_id: int, name_query: str | None = None):
+    """Return current customer balances with one aggregate query for the shop."""
+    totals = (
+        select(
+            Transaction.customer_id.label("customer_id"),
+            func.sum(case((Transaction.type == TransactionType.sale, Transaction.amount), else_=0)).label("credit_sales"),
+            func.sum(case((Transaction.type == TransactionType.payment, Transaction.amount), else_=0)).label("payments"),
+        )
+        .join(Customer, Customer.id == Transaction.customer_id)
+        .where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.customer_id.is_not(None),
+            Customer.shop_id == shop_id,
+            and_(
+                Transaction.type == TransactionType.sale,
+                Transaction.payment_method == "credit",
+            ) | (Transaction.type == TransactionType.payment),
+        )
+        .group_by(Transaction.customer_id)
+    )
+    if name_query:
+        totals = totals.where(Customer.name.ilike(f"%{name_query}%"))
+    totals = totals.subquery()
+    query = (
+        select(
+            Customer,
+            func.coalesce(totals.c.credit_sales, 0),
+            func.coalesce(totals.c.payments, 0),
+        )
+        .outerjoin(totals, totals.c.customer_id == Customer.id)
+        .where(Customer.shop_id == shop_id)
+    )
+    if name_query:
+        query = query.where(Customer.name.ilike(f"%{name_query}%"))
+    return [
+        (customer, Decimal(credit_sales or 0) - Decimal(payments or 0))
+        for customer, credit_sales, payments in db.execute(query.order_by(Customer.name))
+    ]
+
+
+def supplier_balances_for_shop(db: Session, shop_id: int, name_query: str | None = None):
+    """Return current supplier payables with one aggregate query for the shop."""
+    totals = (
+        select(
+            Transaction.supplier_id.label("supplier_id"),
+            func.sum(case((Transaction.type == TransactionType.purchase, Transaction.amount), else_=0)).label("credit_purchases"),
+            func.sum(case((Transaction.type == TransactionType.payment, Transaction.amount), else_=0)).label("payments"),
+        )
+        .join(Supplier, Supplier.id == Transaction.supplier_id)
+        .where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.supplier_id.is_not(None),
+            Supplier.shop_id == shop_id,
+            and_(
+                Transaction.type == TransactionType.purchase,
+                Transaction.payment_method == "credit",
+            ) | (Transaction.type == TransactionType.payment),
+        )
+        .group_by(Transaction.supplier_id)
+    )
+    if name_query:
+        totals = totals.where(Supplier.name.ilike(f"%{name_query}%"))
+    totals = totals.subquery()
+    query = (
+        select(
+            Supplier,
+            func.coalesce(totals.c.credit_purchases, 0),
+            func.coalesce(totals.c.payments, 0),
+        )
+        .outerjoin(totals, totals.c.supplier_id == Supplier.id)
+        .where(Supplier.shop_id == shop_id)
+    )
+    if name_query:
+        query = query.where(Supplier.name.ilike(f"%{name_query}%"))
+    return [
+        (supplier, Decimal(credit_purchases or 0) - Decimal(payments or 0))
+        for supplier, credit_purchases, payments in db.execute(query.order_by(Supplier.name))
+    ]
+
+
 def total_supplier_payable(db: Session, shop_id: int) -> Decimal:
     """Return total outstanding payables owed to all suppliers of the shop."""
-    supplier_ids = list(db.scalars(select(Supplier.id).where(Supplier.shop_id == shop_id)))
-    return sum((supplier_balance(db, s_id) for s_id in supplier_ids), start=Decimal("0"))
+    return sum((balance for _, balance in supplier_balances_for_shop(db, shop_id)), start=Decimal("0"))
 
 
 def serialize_transaction(txn: Transaction) -> dict:
@@ -103,7 +184,17 @@ def serialize_transaction(txn: Transaction) -> dict:
         "is_demo": getattr(txn, "is_demo", False),
         "created_at": txn.created_at,
         "updated_at": txn.updated_at,
-        "items": txn.items,
+        "items": [
+            {
+                "id": item.id,
+                "product_id": item.product_id,
+                "product_name": item.product.name if item.product else None,
+                "quantity": item.quantity,
+                "unit_price": item.unit_price,
+                "adjustment_direction": item.adjustment_direction,
+            }
+            for item in txn.items
+        ],
     }
 
 

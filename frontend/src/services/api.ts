@@ -51,6 +51,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   dashboard: () => request<Dashboard>('/api/dashboard'),
+  khataSummary: () => request<Pick<Dashboard, 'today_sales' | 'today_gross_profit' | 'today_net_profit' | 'outstanding_credit' | 'supplier_payable'>>('/api/khata/summary'),
   shop: () => request<Shop>('/api/shop'),
   updateShop: (data: Partial<Shop>) => request<Shop>('/api/shop', { method: 'PATCH', body: JSON.stringify(data) }),
   currentSession: () => request<Session | null>('/api/sessions/current'),
