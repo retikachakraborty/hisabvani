@@ -22,6 +22,7 @@ import { api } from '../services/api'
 import type { Dashboard as DashboardData } from '../types/api'
 import { Card, ErrorBox, Loading, money } from '../components/ui'
 import { useShopSession } from '../context/ShopSessionContext'
+import { Logo } from '../components/Logo'
 
 export function Dashboard() {
   const [data, setData] = useState<DashboardData | null>(null)
@@ -111,7 +112,7 @@ export function Dashboard() {
     },
     {
       label: 'Supplier Payable',
-      value: money(data.supplier_payable || 0),
+      value: money(data.supplier_payable),
       subtext: 'To be paid to wholesalers',
       icon: Truck,
       tone: 'bg-amber-50 text-amber-700 border-amber-100',
@@ -135,14 +136,22 @@ export function Dashboard() {
   return (
     <div className="space-y-6">
       {/* Date & Shop Title Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <p className="text-sm font-medium text-slate-500">
-            {new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date())}
-          </p>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Namaste, {data.shop.name}
-          </h1>
+      <div className="flex flex-wrap items-center justify-between gap-4 bg-gradient-to-r from-teal-50 via-white to-emerald-50 border border-teal-100/80 rounded-2xl p-4 sm:p-5 shadow-xs">
+        <div className="flex items-center gap-3.5">
+          <Logo size="md" variant="icon" className="drop-shadow-xs" />
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900">
+                Namaste, {data.shop.name}
+              </h1>
+              <span className="hidden sm:inline-block rounded-md bg-teal-100 text-teal-800 text-[10px] font-bold px-1.5 py-0.5">
+                {data.shop.preferred_language || 'Multilingual'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date())} · Awaaz se bahi-khata chalu hai
+            </p>
+          </div>
         </div>
 
         {/* Live Audio & Session Indicator */}

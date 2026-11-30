@@ -24,7 +24,9 @@ def resolve_date_range(range_type: str | None, start_d: date | None, end_d: date
     elif range_type == "last_30_days":
         return today - timedelta(days=29), today, "last_30_days"
     elif range_type in ("all_time", "total_business"):
-        return today - timedelta(days=30), today, "all_time"
+        # The actual bounds are filled in by analytics_report from the shop's
+        # confirmed entries.  A rolling 30-day window is not "all time".
+        return date.min, today, "all_time"
     elif range_type == "custom" and start_d and end_d:
         return start_d, end_d, "custom"
     return today, today, "today"
@@ -68,6 +70,32 @@ def calculate_cogs_and_profit(db: Session, shop_id: int, start_dt: datetime, end
 
     gross_profit = total_sales_revenue - total_cogs
     return total_cogs, gross_profit, cost_data_incomplete
+
+
+def top_selling_products(db: Session, shop_id: int, start_dt: datetime, end_dt: datetime) -> list[dict]:
+    """Aggregate only itemised, confirmed sales; never infer product sales from notes."""
+    rows = db.execute(
+        select(
+            Product.name,
+            func.coalesce(func.sum(TransactionItem.quantity), 0).label("quantity"),
+            func.coalesce(func.sum(TransactionItem.quantity * TransactionItem.unit_price), 0).label("revenue"),
+        )
+        .join(TransactionItem, TransactionItem.product_id == Product.id)
+        .join(Transaction, TransactionItem.transaction_id == Transaction.id)
+        .where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.type == TransactionType.sale,
+            Transaction.created_at.between(start_dt, end_dt),
+        )
+        .group_by(Product.id, Product.name)
+        .order_by(func.sum(TransactionItem.quantity).desc(), Product.name)
+        .limit(10)
+    ).all()
+    return [
+        {"name": name, "quantity": Decimal(str(quantity)), "revenue": Decimal(str(revenue))}
+        for name, quantity, revenue in rows
+    ]
 
 
 def daily_report(db: Session, shop_id: int, day: date | None = None) -> dict:
@@ -143,6 +171,14 @@ def analytics_report(
     end_d: date | None = None,
 ) -> dict:
     start_date, end_date, resolved_label = resolve_date_range(range_type, start_d, end_d)
+    if resolved_label == "all_time":
+        first_entry = db.scalar(
+            select(func.min(Transaction.created_at)).where(
+                Transaction.shop_id == shop_id,
+                Transaction.status == TransactionStatus.confirmed,
+            )
+        )
+        start_date = first_entry.date() if first_entry else datetime.utcnow().date()
     start_dt = datetime.combine(start_date, time.min)
     end_dt = datetime.combine(end_date, time.max)
 
@@ -164,6 +200,10 @@ def analytics_report(
     upi_received = total_range(TransactionType.sale, "upi")
     bank_received = total_range(TransactionType.sale, "bank")
     credit_sales = total_range(TransactionType.sale, "credit")
+    classified_sales = cash_received + upi_received + bank_received + credit_sales
+    # A historical entry with no payment method is not silently assigned to
+    # cash.  Keeping it visible makes the sales reconciliation auditable.
+    unclassified_sales = total_sales - classified_sales
 
     # Repayments (payments with customer_id)
     repayments = Decimal(
@@ -277,6 +317,20 @@ def analytics_report(
     ]
     payable_suppliers = [s for s in supp_balances if s["payable_balance"] != 0]
 
+    confirmed_transaction_count = db.scalar(
+        select(func.count(Transaction.id)).where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.confirmed,
+            Transaction.created_at.between(start_dt, end_dt),
+        )
+    ) or 0
+    pending_transaction_count = db.scalar(
+        select(func.count(Transaction.id)).where(
+            Transaction.shop_id == shop_id,
+            Transaction.status == TransactionStatus.pending,
+        )
+    ) or 0
+
     return {
         "date_range": resolved_label,
         "start_date": start_date.strftime("%Y-%m-%d"),
@@ -284,6 +338,7 @@ def analytics_report(
         "total_sales": total_sales,
         "total_purchases": total_purchases,
         "total_expenses": total_expenses,
+        "cost_of_goods_sold": cogs,
         "gross_profit": gross_profit,
         "net_profit": net_profit,
         "cash_received": cash_received,
@@ -292,15 +347,24 @@ def analytics_report(
         "upi_sales": upi_received,
         "bank_received": bank_received,
         "credit_sales": credit_sales,
+        "unclassified_sales": unclassified_sales,
         "repayments": repayments,
         "supplier_payments": supplier_payments,
+        # These are current ledger balances, deliberately independent of the
+        # selected reporting period.  The labels in the UI call that out.
+        "customer_credit_balance": sum((c["outstanding_balance"] for c in outstanding_customers), start=Decimal("0")),
+        "supplier_payable_balance": sum((s["payable_balance"] for s in payable_suppliers), start=Decimal("0")),
         "cost_data_incomplete": cost_incomplete,
         "time_series": time_series,
+        "top_selling_products": top_selling_products(db, shop_id, start_dt, end_dt),
         "inventory_valuation": inventory_val,
         "low_stock_count": len(low_stock_items),
         "low_stock_products": low_stock_items,
         "outstanding_customers": outstanding_customers,
         "payable_suppliers": payable_suppliers,
+        "supplier_payables": payable_suppliers,
+        "confirmed_transaction_count": confirmed_transaction_count,
+        "pending_transaction_count": pending_transaction_count,
     }
 
 

@@ -37,6 +37,89 @@ from .accounting import confirm_transaction, create_transaction, get_or_create_s
 from ..schemas import TransactionInput
 
 
+LEGACY_TEST_CUSTOMER_NAME = "Docker Persistence Check"
+LEGACY_TEST_CUSTOMER_PHONE = "0000000000"
+
+
+def remove_legacy_test_customer(db: Session) -> int:
+    """Remove only the old Docker persistence-test fixture and its own entries.
+
+    This is intentionally not part of the demo seed.  The exact name/phone
+    conjunction prevents a similarly named real customer from being touched.
+    Any transactions linked to this synthetic customer are fixture data too;
+    no other customer or transaction is considered by this cleanup.
+    """
+    fixtures = list(db.scalars(
+        select(Customer).where(
+            Customer.name == LEGACY_TEST_CUSTOMER_NAME,
+            Customer.phone == LEGACY_TEST_CUSTOMER_PHONE,
+        )
+    ))
+    for fixture in fixtures:
+        for txn in list(db.scalars(select(Transaction).where(Transaction.customer_id == fixture.id))):
+            db.delete(txn)
+        db.delete(fixture)
+    if fixtures:
+        db.commit()
+    return len(fixtures)
+
+
+def repair_legacy_demo_sales(db: Session) -> int:
+    """Bring pre-fix *demo* sale headers in line with their item lines.
+
+    Older releases seeded totals that did not equal the recorded product
+    quantities and selling prices.  This migration is deliberately limited to
+    is_demo rows with item lines; customer-entered transactions are untouched.
+    """
+    repaired = 0
+    demo_sales = list(db.scalars(
+        select(Transaction).where(
+            Transaction.is_demo == True,  # noqa: E712
+            Transaction.type == TransactionType.sale,
+            Transaction.status == TransactionStatus.confirmed,
+        )
+    ))
+    for sale in demo_sales:
+        if not sale.items:
+            continue
+        item_total = sum(
+            ((item.quantity or Decimal("0")) * (item.unit_price or Decimal("0")) for item in sale.items),
+            start=Decimal("0"),
+        )
+        if sale.amount != item_total:
+            sale.amount = item_total
+            repaired += 1
+
+    # The two fully-settled demo khatas must remain settled after their sale
+    # headers are corrected.  These rows are identified by demo status plus
+    # the exact seeded customer, never by a real customer's data.
+    for customer_name in ("Suresh Verma", "Sunita Gupta"):
+        customer = db.scalar(select(Customer).where(Customer.name == customer_name, Customer.is_demo == True))  # noqa: E712
+        if not customer:
+            continue
+        credit_total = sum(
+            (t.amount or Decimal("0") for t in db.scalars(select(Transaction).where(
+                Transaction.customer_id == customer.id,
+                Transaction.is_demo == True,  # noqa: E712
+                Transaction.type == TransactionType.sale,
+                Transaction.payment_method == "credit",
+                Transaction.status == TransactionStatus.confirmed,
+            ))), start=Decimal("0")
+        )
+        payment = db.scalar(select(Transaction).where(
+            Transaction.customer_id == customer.id,
+            Transaction.is_demo == True,  # noqa: E712
+            Transaction.type == TransactionType.payment,
+            Transaction.status == TransactionStatus.confirmed,
+        ))
+        if payment and payment.amount != credit_total:
+            payment.amount = credit_total
+            repaired += 1
+    if repaired:
+        db.commit()
+    return repaired
+
+
 def is_demo_seeded(db: Session, shop_id: int) -> bool:
     """Check if demo data is already present in this shop."""
     count = db.scalar(
@@ -325,31 +408,31 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
     sales_defs = [
         # 9 Credit Sales:
         # 1. Ramesh: ₹750 credit
-        ("Ramesh Kumar", 750, "credit", "Ramesh ji ko 5kg chawal, 1kg dal aur 2kg cheeni udhaar diya", two_days_ago, [
+        ("Ramesh Kumar", 700, "credit", "Ramesh ji ko 5kg chawal, 1kg dal aur 2kg cheeni udhaar diya", two_days_ago, [
             ("Basmati Rice", 5, 90), ("Toor Dal", 1, 160), ("Sugar", 2, 45)
         ]),
         # 2. Suresh: ₹400 credit (will be repaid fully)
-        ("Suresh Verma", 400, "credit", "Suresh ji ko 5kg atta aur 1L tel udhaar", two_days_ago, [
+        ("Suresh Verma", 365, "credit", "Suresh ji ko 5kg atta aur 1L tel udhaar", two_days_ago, [
             ("Atta (Wheat Flour)", 5, 42), ("Mustard Oil", 1, 155)
         ]),
         # 3. Anita: ₹920 credit
-        ("Anita Devi", 920, "credit", "Anita ji ko 1L ghee aur 2 packet chai patti udhaar", two_days_ago, [
+        ("Anita Devi", 900, "credit", "Anita ji ko 1L ghee aur 2 packet chai patti udhaar", two_days_ago, [
             ("Desi Ghee", 1, 620), ("Tea Leaves (Chai Patti)", 2, 140)
         ]),
         # 4. Rajesh: ₹640 credit
-        ("Rajesh Sharma", 640, "credit", "Rajesh ji ko 2kg toor dal aur 3kg chawal udhaar", yesterday, [
+        ("Rajesh Sharma", 618, "credit", "Rajesh ji ko 2kg toor dal aur 3kg chawal udhaar", yesterday, [
             ("Toor Dal", 2, 160), ("Basmati Rice", 3, 90), ("Tata Salt", 1, 28)
         ]),
         # 5. Vikram: ₹1200 credit
-        ("Vikram Singh", 1200, "credit", "Vikram ji ne 1L ghee, 2 haldi aur 2 mirch udhaar li", yesterday, [
+        ("Vikram Singh", 950, "credit", "Vikram ji ne 1L ghee, 2 haldi aur 2 mirch udhaar li", yesterday, [
             ("Desi Ghee", 1, 620), ("Turmeric Powder (Haldi)", 2, 40), ("Red Chilli Powder", 2, 55), ("Bath Soap", 4, 35)
         ]),
         # 6. Sunita: ₹350 credit (will be repaid fully)
-        ("Sunita Gupta", 350, "credit", "Sunita ji ko washing powder aur sabun udhaar", yesterday, [
+        ("Sunita Gupta", 323, "credit", "Sunita ji ko washing powder aur sabun udhaar", yesterday, [
             ("Washing Powder", 2, 95), ("Bath Soap", 3, 35), ("Tata Salt", 1, 28)
         ]),
         # 7. Manoj: ₹580 credit
-        ("Manoj Tiwari", 580, "credit", "Manoj ji ko 4kg chawal aur 5kg atta udhaar", yesterday, [
+        ("Manoj Tiwari", 570, "credit", "Manoj ji ko 4kg chawal aur 5kg atta udhaar", yesterday, [
             ("Basmati Rice", 4, 90), ("Atta (Wheat Flour)", 5, 42)
         ]),
         # 8. Deepak: ₹480 credit
@@ -357,12 +440,12 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
             ("Mustard Oil", 2, 155), ("Maggi Noodles", 5, 14), ("Marie Gold Biscuits", 5, 20)
         ]),
         # 9. Rahim: ₹500 credit
-        ("Rahim Khan", 500, "credit", "Rahim ji ko 5kg chawal aur 1kg namak udhaar diya", now - timedelta(hours=4), [
+        ("Rahim Khan", 478, "credit", "Rahim ji ko 5kg chawal aur 1kg namak udhaar diya", now - timedelta(hours=4), [
             ("Basmati Rice", 5, 90), ("Tata Salt", 1, 28)
         ]),
 
         # 7 Cash Sales:
-        ("Priya Patel", 360, "cash", "Priya ji ne 2kg toor dal cash mein kharidi", two_days_ago, [
+        ("Priya Patel", 348, "cash", "Priya ji ne 2kg toor dal cash mein kharidi", two_days_ago, [
             ("Toor Dal", 2, 160), ("Tata Salt", 1, 28)
         ]),
         ("Geeta Yadav", 420, "cash", "Geeta ji ne 10kg atta nagad liya", two_days_ago, [
@@ -371,16 +454,16 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
         ("Babita Das", 280, "cash", "Babita ji ne 2 packet chai patti nagad li", yesterday, [
             ("Tea Leaves (Chai Patti)", 2, 140)
         ]),
-        (None, 455, "cash", "Grahak ne 2L sarson tel aur 3 biscuit packet liye", yesterday, [
+        (None, 370, "cash", "Grahak ne 2L sarson tel aur 3 biscuit packet liye", yesterday, [
             ("Mustard Oil", 2, 155), ("Marie Gold Biscuits", 3, 20)
         ]),
-        (None, 270, "cash", "Cash counter sale - 3kg sugar, 2 packet maggi", yesterday, [
+        (None, 163, "cash", "Cash counter sale - 3kg sugar, 2 packet maggi", yesterday, [
             ("Sugar", 3, 45), ("Maggi Noodles", 2, 14)
         ]),
-        (None, 390, "cash", "Cash sale - Toothpaste aur sabun", now - timedelta(hours=5), [
+        (None, 365, "cash", "Cash sale - Toothpaste aur sabun", now - timedelta(hours=5), [
             ("Toothpaste", 4, 65), ("Bath Soap", 3, 35)   # Toothpaste stock reduction -> drives down to 3!
         ]),
-        ("Geeta Yadav", 195, "cash", "Geeta ji ne 1 packet haldi aur 2 packet mirch nagad kharidi", now - timedelta(hours=3), [
+        ("Geeta Yadav", 150, "cash", "Geeta ji ne 1 packet haldi aur 2 packet mirch nagad kharidi", now - timedelta(hours=3), [
             ("Turmeric Powder (Haldi)", 1, 40), ("Red Chilli Powder", 2, 55)  # Red chilli reduction -> drives down to 4!
         ]),
 
@@ -391,13 +474,13 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
         ("Priya Patel", 450, "upi", "Priya ji ne 5kg chawal UPI se kharide", yesterday, [
             ("Basmati Rice", 5, 90)
         ]),
-        (None, 520, "upi", "UPI customer payment - Dal aur Atta", yesterday, [
+        (None, 470, "upi", "UPI customer payment - Dal aur Atta", yesterday, [
             ("Moong Dal", 2, 130), ("Atta (Wheat Flour)", 5, 42)
         ]),
         ("Amit Sen", 320, "upi", "Amit ji ne 10 packet Taaza Milk UPI se liya", now - timedelta(hours=6), [
             ("Taaza Milk", 10, 32)
         ]),
-        (None, 260, "upi", "UPI counter sale - Toor Dal aur Garam Masala", now - timedelta(hours=3), [
+        (None, 250, "upi", "UPI counter sale - Toor Dal aur Garam Masala", now - timedelta(hours=3), [
             ("Toor Dal", 1, 160), ("Garam Masala", 2, 45)
         ]),
         (None, 195, "upi", "UPI payment - Toothpaste aur biscuit", now - timedelta(hours=1), [
@@ -439,10 +522,10 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
     repayment_defs = [
         # Customer, Amount, Method, Note, Date
         ("Ramesh Kumar", 400, "cash", "Ramesh ji ne purane udhaar ke 400 rupaye nagad diye", yesterday),
-        ("Suresh Verma", 400, "upi", "Suresh ji ne poora udhaar 400 rupaye UPI se chukaya", yesterday),
+        ("Suresh Verma", 365, "upi", "Suresh ji ne poora udhaar 365 rupaye UPI se chukaya", yesterday),
         ("Anita Devi", 500, "upi", "Anita ji ne 500 rupaye udhaar jama kiye via UPI", now - timedelta(hours=7)),
         ("Rajesh Sharma", 300, "cash", "Rajesh ji ne 300 rupaye aakar jama karwaye", now - timedelta(hours=5)),
-        ("Sunita Gupta", 350, "cash", "Sunita ji ne 350 rupaye nagad chuka diye", now - timedelta(hours=3)),
+        ("Sunita Gupta", 323, "cash", "Sunita ji ne 323 rupaye nagad chuka diye", now - timedelta(hours=3)),
         ("Deepak Joshi", 200, "upi", "Deepak ji ne 200 rupaye UPI se transfer kiye", now - timedelta(hours=2)),
     ]
 

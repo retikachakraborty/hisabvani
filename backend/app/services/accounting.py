@@ -82,6 +82,9 @@ def total_supplier_payable(db: Session, shop_id: int) -> Decimal:
 
 
 def serialize_transaction(txn: Transaction) -> dict:
+    cust_name = txn.customer.name if txn.customer else (
+        txn.category.split(":", 1)[1] if txn.category and txn.category.startswith("new_cust:") else None
+    )
     return {
         "id": txn.id,
         "type": txn.type,
@@ -90,7 +93,7 @@ def serialize_transaction(txn: Transaction) -> dict:
         "category": txn.category,
         "status": txn.status,
         "customer_id": txn.customer_id,
-        "customer_name": txn.customer.name if txn.customer else None,
+        "customer_name": cust_name,
         "supplier_id": txn.supplier_id,
         "supplier_name": txn.supplier.name if txn.supplier else None,
         "language": txn.language,

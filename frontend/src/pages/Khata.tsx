@@ -29,9 +29,10 @@ export function Khata() {
   const [summary, setSummary] = useState<Awaited<ReturnType<typeof api.dashboard>> | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [suppliersLoading, setSuppliersLoading] = useState(true)
 
   const loadSummary = useCallback(() => {
-    api.dashboard().then(setSummary).catch(() => {})
+    api.dashboard().then(setSummary).catch((e: Error) => setError(e.message))
   }, [])
 
   useEffect(() => {
@@ -47,15 +48,19 @@ export function Khata() {
 
   // Load Suppliers
   const loadSuppliers = useCallback(() => {
+    setSuppliersLoading(true)
     api.suppliers(suppQuery)
       .then(setSuppliers)
       .catch((e: Error) => setError(e.message))
+      .finally(() => setSuppliersLoading(false))
   }, [suppQuery])
 
   useEffect(() => {
-    if (activeTab === 'customers') loadCustomers()
-    else loadSuppliers()
-  }, [activeTab, loadCustomers, loadSuppliers])
+    // Both ledger summaries are visible in the tab bar on first render.
+    // Fetch them immediately instead of showing a computed zero until a tab click.
+    loadCustomers()
+    loadSuppliers()
+  }, [loadCustomers, loadSuppliers])
 
   // Load Customer Ledger
   useEffect(() => {
@@ -120,8 +125,8 @@ export function Khata() {
     }
   }
 
-  const totalCustomerCredit = customers.reduce((sum, c) => sum + (c.outstanding_balance || 0), 0)
-  const totalSupplierPayable = suppliers.reduce((sum, s) => sum + (s.outstanding_payable || 0), 0)
+  const totalCustomerCredit = customers.reduce((sum, c) => sum + (parseFloat(String(c.outstanding_balance)) || 0), 0)
+  const totalSupplierPayable = suppliers.reduce((sum, s) => sum + (parseFloat(String(s.payable_balance)) || 0), 0)
 
   return (
     <div className="space-y-6">
@@ -155,7 +160,7 @@ export function Khata() {
             <Truck size={16} />
             <span>Suppliers (Payable)</span>
             <span className="ml-1 rounded-full bg-blue-100 px-2 py-0.5 text-xs text-blue-800">
-              {money(totalSupplierPayable)}
+              {suppliersLoading ? 'Loading…' : money(totalSupplierPayable)}
             </span>
           </button>
         </div>
@@ -368,7 +373,7 @@ export function Khata() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-slate-500">
-              Total Payable to Wholesalers / Suppliers: <strong className="text-slate-900">{money(totalSupplierPayable)}</strong>
+              Total Payable to Wholesalers / Suppliers: <strong className="text-slate-900">{suppliersLoading ? 'Loading…' : money(totalSupplierPayable)}</strong>
             </p>
             <button
               className={button}
@@ -446,8 +451,8 @@ export function Khata() {
                         {s.contact_info ? `${s.contact_info} · ` : ''}{s.phone || 'No phone'}
                       </p>
                     </div>
-                    <b className={`text-sm ${s.outstanding_payable > 0 ? 'text-amber-700' : 'text-slate-600'}`}>
-                      {money(s.outstanding_payable)}
+                    <b className={`text-sm ${s.payable_balance > 0 ? 'text-amber-700' : 'text-slate-600'}`}>
+                      {money(s.payable_balance)}
                     </b>
                   </button>
                 ))}

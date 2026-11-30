@@ -62,11 +62,13 @@ export function Reports() {
   const cashVal = report ? Number(report.cash_received ?? report.cash_sales ?? 0) : 0
   const upiVal = report ? Number(report.upi_received ?? report.upi_sales ?? 0) : 0
   const creditVal = report ? Number(report.credit_sales ?? 0) : 0
+  const unclassifiedVal = report ? Number(report.unclassified_sales ?? 0) : 0
 
   const paymentBreakdownData = [
     { name: 'Cash', value: cashVal },
     { name: 'UPI / Digital', value: upiVal },
     { name: 'Credit (Udhaar)', value: creditVal },
+    ...(unclassifiedVal ? [{ name: 'Needs payment review', value: unclassifiedVal }] : []),
   ]
 
   return (
@@ -217,7 +219,7 @@ export function Reports() {
             <Card className="p-3.5">
               <div className="flex items-center justify-between">
                 <div>
-                  <span className="text-xs text-slate-500">Customer Credit (Udhaar)</span>
+                  <span className="text-xs text-slate-500">Customer Credit (Current)</span>
                   <p className="text-lg font-bold text-purple-700">{money(report.customer_credit_balance)}</p>
                 </div>
                 <div className="rounded-lg bg-purple-50 p-2 text-purple-700">
@@ -229,7 +231,7 @@ export function Reports() {
             <Card className="p-3.5">
               <div className="flex items-center justify-between">
                 <div>
-                  <span className="text-xs text-slate-500">Supplier Payable Balance</span>
+                  <span className="text-xs text-slate-500">Supplier Payable (Current)</span>
                   <p className="text-lg font-bold text-amber-700">{money(report.supplier_payable_balance)}</p>
                 </div>
                 <div className="rounded-lg bg-amber-50 p-2 text-amber-700">
@@ -238,6 +240,12 @@ export function Reports() {
               </div>
             </Card>
           </div>
+
+          {report.cost_data_incomplete && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              Some historical sales have no item or cost record. COGS and gross profit include only known product costs; the affected entries are not estimated.
+            </div>
+          )}
 
           {/* Charts Row */}
           <div className="grid gap-6 lg:grid-cols-5">

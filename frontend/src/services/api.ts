@@ -16,11 +16,35 @@ import type {
 
 const base = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
+export function formatErrorDetail(detail: unknown): string {
+  if (!detail) return 'Something went wrong';
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map(item => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray((item as { loc?: unknown[] }).loc)
+            ? (item as { loc: unknown[] }).loc.join(' -> ')
+            : '';
+          const msg = (item as { msg?: string }).msg || JSON.stringify(item);
+          return loc ? `[${loc}]: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .join('; ');
+  }
+  if (typeof detail === 'object') {
+    return (detail as { message?: string }).message || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${base}${path}`, { headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) }, ...init })
   if (!response.ok) {
     const data = await response.json().catch(() => ({ detail: 'Something went wrong' }))
-    throw new Error(data.detail || 'Something went wrong')
+    throw new Error(formatErrorDetail(data.detail))
   }
   return response.status === 204 ? (undefined as T) : response.json()
 }
@@ -70,7 +94,7 @@ export const api = {
   voice: async (blob: Blob) => {
     const data = new FormData(); data.append('audio', blob, 'hisabvani-segment.webm')
     const response = await fetch(`${base}/api/voice/process`, { method: 'POST', body: data })
-    if (!response.ok) { const error = await response.json().catch(() => ({ detail: 'Voice processing failed' })); throw new Error(error.detail) }
+    if (!response.ok) { const error = await response.json().catch(() => ({ detail: 'Voice processing failed' })); throw new Error(formatErrorDetail(error.detail)) }
     return response.json()
   },
   exportUrl: (format: 'excel' | 'pdf', range?: string, start_date?: string, end_date?: string) => {
@@ -98,7 +122,7 @@ export const api = {
       const res = await fetch(`${base}/api/voice/conversational-turn`, { method: 'POST', body: data });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: 'Voice processing failed' }));
-        throw new Error(err.detail || 'Voice processing failed');
+        throw new Error(formatErrorDetail(err.detail));
       }
       return res.json();
     } else {

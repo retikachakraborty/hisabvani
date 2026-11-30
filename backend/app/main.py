@@ -7,7 +7,7 @@ from .config import get_settings
 from .database import Base, SessionLocal, engine
 from .routes import router
 from .services.accounting import get_or_create_shop
-from .services.seed import is_demo_seeded, seed_demo_data
+from .services.seed import is_demo_seeded, remove_legacy_test_customer, repair_legacy_demo_sales, seed_demo_data
 
 
 def ensure_sqlite_schema():
@@ -35,6 +35,10 @@ async def lifespan(_: FastAPI):
     db = SessionLocal()
     try:
         shop = get_or_create_shop(db)
+        # One-time, exact cleanup for an old manual Docker persistence test.
+        # It is separate from seed data and is safe on every restart.
+        remove_legacy_test_customer(db)
+        repair_legacy_demo_sales(db)
         if get_settings().auto_seed_demo and not is_demo_seeded(db, shop.id):
             seed_demo_data(db)
     except Exception as exc:
@@ -53,11 +57,38 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "https://hisabvani-delta.vercel.app",],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "https://hisabvani-delta.vercel.app"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+import logging
+from fastapi import Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+logger = logging.getLogger("hisabvani")
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    error_summaries = []
+    for err in errors:
+        loc = " -> ".join(str(l) for l in err.get("loc", []))
+        msg = err.get("msg", "")
+        error_type = err.get("type", "")
+        error_summaries.append(f"[{loc}]: {msg} ({error_type})")
+    logger.warning(
+        f"Request validation failure on {request.method} {request.url.path}: {'; '.join(error_summaries)}"
+    )
+    formatted_detail = "; ".join(error_summaries)
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={"detail": formatted_detail, "errors": errors},
+    )
+
 
 app.include_router(router)
 

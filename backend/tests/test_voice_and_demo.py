@@ -56,17 +56,17 @@ def test_demo_data_seeding_and_reconciliation(client):
         customers = client.get("/api/customers").json()
         assert len(customers) == 14
 
-        # Suresh Verma: ₹400 credit, ₹400 repaid -> balance must be exactly 0 (settled)
+        # Suresh Verma: ₹365 credit, ₹365 repaid -> balance must be exactly 0 (settled)
         suresh = next(c for c in customers if c["name"] == "Suresh Verma")
         assert Decimal(str(suresh["outstanding_balance"])) == Decimal("0")
 
-        # Sunita Gupta: ₹350 credit, ₹350 repaid -> balance must be exactly 0 (settled)
+        # Sunita Gupta: ₹323 credit, ₹323 repaid -> balance must be exactly 0 (settled)
         sunita = next(c for c in customers if c["name"] == "Sunita Gupta")
         assert Decimal(str(sunita["outstanding_balance"])) == Decimal("0")
 
-        # Ramesh Kumar: ₹750 credit, ₹400 repaid -> balance must be exactly 350
+        # Ramesh Kumar: ₹700 itemised credit sale, ₹400 repaid -> balance ₹300
         ramesh = next(c for c in customers if c["name"] == "Ramesh Kumar")
-        assert Decimal(str(ramesh["outstanding_balance"])) == Decimal("350")
+        assert Decimal(str(ramesh["outstanding_balance"])) == Decimal("300")
 
         # Pending count
         pending_txns = client.get("/api/transactions?status=pending").json()
@@ -113,7 +113,7 @@ def test_conversational_turn_voice_confirmation(client):
     seed_demo_data(db, force=True)
     db.close()
 
-    # Turn 1: Propose credit sale of 100 for Ramesh (current balance: 350)
+    # Turn 1: Propose credit sale of 100 for Ramesh (current balance: 300)
     t1 = client.post(
         "/api/voice/conversational-turn-json",
         json={"text": "Ramesh ko 100 rupaye ka samaan udhaar diya.", "language": "Hindi"},
@@ -121,9 +121,9 @@ def test_conversational_turn_voice_confirmation(client):
     txn_id = t1["transaction"]["id"]
     cust_id = t1["transaction"]["customer_id"]
 
-    # Balance before confirmation must still be 350
+    # Balance before confirmation must still be 300
     bal_before = client.get(f"/api/customers/{cust_id}").json()["outstanding_balance"]
-    assert Decimal(str(bal_before)) == Decimal("350")
+    assert Decimal(str(bal_before)) == Decimal("300")
 
     # Turn 2: Shopkeeper says "Haan, kar do"
     t2 = client.post(
@@ -140,9 +140,9 @@ def test_conversational_turn_voice_confirmation(client):
     assert "darj ho gaya hai" in t2["prompt_message"]
     assert t2["transaction"]["status"] == "confirmed"
 
-    # Live balance must now be updated: 350 + 100 = 450
+    # Live balance must now be updated: 300 + 100 = 400
     bal_after = client.get(f"/api/customers/{cust_id}").json()["outstanding_balance"]
-    assert Decimal(str(bal_after)) == Decimal("450")
+    assert Decimal(str(bal_after)) == Decimal("400")
 
 
 # ---------------------------------------------------------------------------
@@ -227,9 +227,9 @@ def test_conversational_turn_voice_correction_and_confirm(client):
     assert t3["status"] == "confirmed"
     assert Decimal(str(t3["transaction"]["amount"])) == Decimal("200")
 
-    # Customer balance updated by corrected amount (350 + 200 = 550)
+    # Customer balance updated by corrected amount (300 + 200 = 500)
     bal = client.get(f"/api/customers/{cust_id}").json()["outstanding_balance"]
-    assert Decimal(str(bal)) == Decimal("550")
+    assert Decimal(str(bal)) == Decimal("500")
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +263,7 @@ def test_ambiguous_response_never_saves(client):
 
     # Balance must be completely unchanged
     bal = client.get(f"/api/customers/{cust_id}").json()["outstanding_balance"]
-    assert Decimal(str(bal)) == Decimal("350")
+    assert Decimal(str(bal)) == Decimal("300")
 
 
 # ---------------------------------------------------------------------------
@@ -326,3 +326,70 @@ def test_multilingual_confirmation_prompts(client):
         json={"text": "Credit sale of 200 rupees for Rahim", "language": "English"},
     ).json()
     assert "Shall I record a credit sale" in en["prompt_message"]
+
+
+def test_bala_upa_multiturn_sale_keeps_context_and_confirms_once(client):
+    """Regression: ASR "UPA" and Hindi confirmation retain a complete sale."""
+    db = SessionLocal()
+    seed_demo_data(db, force=True)
+    db.close()
+
+    first = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "Bala ji ko 10 packet biscuit becha. 100 rupaya.", "language": "Hindi"},
+    ).json()
+    txn_id = first["transaction"]["id"]
+    assert first["conversation_state"] == "awaiting_payment_method"
+    assert first["transaction"]["amount"] == 100
+    assert first["transaction"]["items"][0]["quantity"] == 10
+
+    payment = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "UPA", "pending_transaction_id": txn_id, "language": "Hindi"},
+    ).json()
+    assert payment["intent"] == "provide_payment_method"
+    assert payment["status"] == "awaiting_confirmation"
+    assert payment["transaction"]["id"] == txn_id
+    assert payment["transaction"]["amount"] == 100
+    assert payment["transaction"]["payment_method"] == "upi"
+    assert "Bala" in payment["prompt_message"]
+
+    confirmed = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "हाँ, कर दो.", "pending_transaction_id": txn_id, "language": "Hindi"},
+    ).json()
+    assert confirmed["intent"] == "confirm"
+    assert confirmed["status"] == "confirmed"
+    assert confirmed["transaction"]["status"] == "confirmed"
+    assert confirmed["transaction"]["payment_method"] == "upi"
+    assert confirmed["transaction"]["customer_name"] == "Bala"
+
+    # Idempotent confirmation cannot create a second sale.
+    again = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "confirm", "pending_transaction_id": txn_id, "language": "Hindi"},
+    ).json()
+    assert again["status"] == "confirmed"
+
+
+def test_payment_correction_after_selection_remains_pending(client):
+    db = SessionLocal()
+    seed_demo_data(db, force=True)
+    db.close()
+    initial = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "Rajesh ko 100 rupaye ka chawal diya.", "language": "Hindi"},
+    ).json()
+    txn_id = initial["transaction"]["id"]
+    selected = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "UPI", "pending_transaction_id": txn_id, "language": "Hindi"},
+    ).json()
+    assert selected["transaction"]["payment_method"] == "upi"
+    corrected = client.post(
+        "/api/voice/conversational-turn-json",
+        json={"text": "UPI nahi, cash", "pending_transaction_id": txn_id, "language": "Hindi"},
+    ).json()
+    assert corrected["intent"] == "correct"
+    assert corrected["transaction"]["payment_method"] == "cash"
+    assert corrected["status"] == "awaiting_confirmation"

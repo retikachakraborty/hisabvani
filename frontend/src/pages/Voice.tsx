@@ -42,23 +42,22 @@ export function Voice() {
 
   // Pre-configured simulation chips for judges & users
   const initialSampleChips = [
-    { label: 'Hindi (Credit Sale)', text: 'Ramesh ji ko 250 rupaye ka samaan udhaar diya.', lang: 'Hindi' },
-    { label: 'Missing Payment Method (Guided Q&A)', text: '500 rupaye ki cheeni bechi.', lang: 'Hindi' },
-    { label: 'Voice Stock Addition (Purchase & Price)', text: 'Dus packet haldi khareedi.', lang: 'Hindi' },
-    { label: 'Bengali (Credit Sale)', text: 'রাহিমকে ২০০ টাকার মাল বাকিতে দিলাম।', lang: 'Bengali' },
-    { label: 'Assamese (Payment)', text: 'ৰমেশে ২০০ টকা ঘূৰাই দিলে।', lang: 'Assamese' },
-    { label: 'English (Purchase)', text: 'Bought five packets of tea for 400 rupees cash.', lang: 'English' },
-    { label: 'Hindi (Supplier Purchase)', text: 'Gupta Traders se 1400 rupaye ka chawal udhaar khareeda.', lang: 'Hindi' },
-    { label: 'Hindi (Expense)', text: '300 rupaye ka petrol kharcha hua.', lang: 'Hindi' },
+    { label: 'Hindi Sale', text: 'Rajesh ji ko do kilo chawal sau rupaye cash mein diya.', lang: 'Hindi' },
+    { label: 'Assamese Sale', text: 'ৰমেশক দুটা চাবোন সত্তৰ টকাত নগদ দিলে।', lang: 'Assamese' },
+    { label: 'Bengali Sale', text: 'রাজেশ এসেছিল। তাকে দুই কেজি চাল একশো টাকায় দিলাম। নগদ নিয়েছি।', lang: 'Bengali' },
+    { label: 'English Sale', text: 'Sold two packets of salt for forty rupees cash to Ramesh.', lang: 'English' },
+    { label: 'Code-Switching (Hinglish)', text: 'Deepak ko two packets biscuits for thirty rupees UPI se becha.', lang: 'auto' },
+    { label: 'Clarify Missing Amount', text: 'Rajesh ji ko do kilo chawal becha.', lang: 'Hindi' },
+    { label: 'Clarify Payment Method', text: 'Rajesh ji ko do kilo chawal sau rupaye ka diya.', lang: 'Hindi' },
+    { label: 'Purchase / Restock', text: 'Bought five packets of tea for 400 rupees cash.', lang: 'English' },
   ]
 
   const followUpChips = [
     { label: 'Confirm: "Haan, kar do"', text: 'Haan, kar do' },
-    { label: 'Payment Answer: "Cash mein diya"', text: 'Cash' },
-    { label: 'Payment Answer: "UPI se aaya"', text: 'UPI' },
-    { label: 'Purchase Cost: "40 rupaye khareed"', text: '40 rupaye khareed bhav' },
-    { label: 'Selling Price: "50 rupaye bechna"', text: '50 rupaye mein bechna hai' },
-    { label: 'Correct: "Nahi, 200 rupaye tha"', text: 'Nahi, 200 rupaye tha' },
+    { label: 'Amount: "Sau rupaye"', text: 'Sau rupaye' },
+    { label: 'Payment: "UPI"', text: 'UPI' },
+    { label: 'Payment: "Cash mein"', text: 'Cash' },
+    { label: 'Correct: "Nahi, 150 rupaye"', text: 'Nahi, 150 rupaye' },
     { label: 'Repeat: "Dobara batao"', text: 'Dobara batao' },
     { label: 'Reject: "Nahi, cancel karo"', text: 'Nahi, cancel karo' },
     { label: 'Ambiguous: "Shayad baad mein"', text: 'Shayad baad mein' },
@@ -90,11 +89,13 @@ export function Voice() {
           <select
             value={currentLanguage}
             onChange={e => setLanguage(e.target.value)}
-            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium outline-none focus:border-emerald-500"
+            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium outline-none focus:border-emerald-500 shadow-xs"
           >
-            {['Hindi', 'Bengali', 'Assamese', 'English'].map(l => (
-              <option key={l} value={l}>{l}</option>
-            ))}
+            <option value="auto">🌐 Auto-detect (Whisper)</option>
+            <option value="Hindi">🇮🇳 Hindi (हिन्दी)</option>
+            <option value="Assamese">🇮🇳 Assamese (অসমীয়া)</option>
+            <option value="Bengali">🇮🇳 Bengali (বাংলা)</option>
+            <option value="English">🇬🇧 English</option>
           </select>
           <button
             onClick={resetConversation}

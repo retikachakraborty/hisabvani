@@ -7,7 +7,10 @@ from .models import SessionStatus, StockAdjustmentDirection, TransactionStatus, 
 
 
 class ORMModel(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    # The browser contract declares all monetary/quantity fields as numbers.
+    # Pydantic v2 otherwise serializes Decimal as strings, which made an
+    # otherwise valid voice proposal disagree with the API contract.
+    model_config = ConfigDict(from_attributes=True, json_encoders={Decimal: float})
 
 
 class ShopOut(ORMModel):
@@ -159,6 +162,7 @@ class ExtractedProposal(BaseModel):
     category: str | None = None
     product_name: str | None = None
     quantity: Decimal | None = Field(default=None, gt=0)
+    unit: str | None = None
     unit_cost: Decimal | None = Field(default=None, ge=0)
     selling_price: Decimal | None = Field(default=None, ge=0)
     language: str | None = None
@@ -222,6 +226,7 @@ class AnalyticsReportOut(BaseModel):
     total_sales: Decimal
     total_purchases: Decimal
     total_expenses: Decimal
+    cost_of_goods_sold: Decimal
     gross_profit: Decimal
     net_profit: Decimal
     cash_received: Decimal
@@ -230,8 +235,11 @@ class AnalyticsReportOut(BaseModel):
     upi_sales: Decimal | None = None
     bank_received: Decimal
     credit_sales: Decimal
+    unclassified_sales: Decimal
     repayments: Decimal
     supplier_payments: Decimal
+    customer_credit_balance: Decimal
+    supplier_payable_balance: Decimal
     cost_data_incomplete: bool
     time_series: list[TimeSeriesPoint]
     inventory_valuation: Decimal
@@ -239,3 +247,7 @@ class AnalyticsReportOut(BaseModel):
     low_stock_products: list[dict]
     outstanding_customers: list[dict]
     payable_suppliers: list[dict]
+    supplier_payables: list[dict] = []
+    confirmed_transaction_count: int
+    pending_transaction_count: int
+    top_selling_products: list[dict] = []

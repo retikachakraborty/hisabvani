@@ -69,6 +69,13 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
   const pendingTxnRef = useRef<Transaction | null>(null)
   const currentLanguageRef = useRef<string>('Hindi')
 
+  // Single-owner restart refs
+  const isProcessingRef = useRef<boolean>(false)        // true while backend round-trip is in flight
+  const turnQueueRef = useRef<{ audio?: Blob; text?: string } | null>(null) // queued turn while processing
+  const activeUtterancesRef = useRef<SpeechSynthesisUtterance[]>([]) // keep utterances alive (prevents GC drop)
+  const stopReasonRef = useRef<'vad_turn' | 'tts_suppress' | 'user_stop' | null>(null)
+  const ttsGenerationRef = useRef(0) // prevents a cancelled utterance restarting the recorder mid-response
+
   isSpeakingUtteranceRef.current = isSpeaking
   isListeningRef.current = isListening
   pendingTxnRef.current = pendingTxn
@@ -99,27 +106,34 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     refreshShopAndSession()
   }, [refreshShopAndSession])
 
-  // Helper to slice and restart MediaRecorder for continuous VAD
-  const restartSliceRecording = () => {
-    if (!mediaRecorderRef.current || mediaRecorderRef.current.state === 'inactive') return
-    try {
-      if (mediaRecorderRef.current.state === 'recording') {
-        shouldProcessSliceRef.current = false
-        mediaRecorderRef.current.stop()
-      }
+  // ─── Single-owner MediaRecorder restart ──────────────────────────────────
+  // This is the ONLY place that calls mediaRecorderRef.current.start().
+  // speakText and recorder.onstop must call this instead of calling .start() directly.
+  const checkAndResumeCapture = () => {
+    if (
+      isListeningRef.current &&
+      !isSpeakingUtteranceRef.current &&
+      !isProcessingRef.current &&
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state === 'inactive'
+    ) {
       audioChunksRef.current = []
-      mediaRecorderRef.current.start()
       hasVoiceActivityRef.current = false
       silenceStartRef.current = null
       shouldProcessSliceRef.current = false
-    } catch {
-      // Ignore restart jitter
+      stopReasonRef.current = null
+      try {
+        mediaRecorderRef.current.start()
+      } catch {
+        // stream may have been torn down during stop
+      }
     }
   }
 
   // Browser TTS implementation
   const speakText = useCallback((text: string, langName: string) => {
     if (!('speechSynthesis' in window)) return
+    const generation = ++ttsGenerationRef.current
     window.speechSynthesis.cancel()
 
     const utterance = new SpeechSynthesisUtterance(text)
@@ -140,44 +154,57 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     }
     utterance.rate = 0.95
 
+    // Keep utterance alive so the browser does not GC it before onend fires
+    activeUtterancesRef.current.push(utterance)
+
+    // Backup timer: if onend never fires within 10 s, clean up anyway
+    const backupTimer = window.setTimeout(() => {
+      if (generation !== ttsGenerationRef.current) return
+      isSpeakingUtteranceRef.current = false
+      setIsSpeaking(false)
+      activeUtterancesRef.current = activeUtterancesRef.current.filter(u => u !== utterance)
+      checkAndResumeCapture()
+    }, 10_000)
+
     utterance.onstart = () => {
+      if (generation !== ttsGenerationRef.current) return
+      isSpeakingUtteranceRef.current = true
       setIsSpeaking(true)
-      // Stop current slice recording so mic does not catch TTS voice
+      // Suppress recorder so TTS output is not submitted as a shopkeeper turn
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        stopReasonRef.current = 'tts_suppress'
         shouldProcessSliceRef.current = false
         mediaRecorderRef.current.stop()
       }
     }
     utterance.onend = () => {
+      window.clearTimeout(backupTimer)
+      activeUtterancesRef.current = activeUtterancesRef.current.filter(u => u !== utterance)
+      if (generation !== ttsGenerationRef.current) return
+      isSpeakingUtteranceRef.current = false
       setIsSpeaking(false)
-      // Resume listening cleanly after small delay
-      if (isListeningRef.current) {
-        audioChunksRef.current = []
-        hasVoiceActivityRef.current = false
-        silenceStartRef.current = null
-        shouldProcessSliceRef.current = false
-        setTimeout(() => {
-          if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'inactive') {
-            try {
-              mediaRecorderRef.current.start()
-            } catch {}
-          }
-        }, 300)
-      }
+      // Delegate restart to the single owner after a brief delay so the recorder
+      // onstop (from the tts_suppress stop above) finishes first
+      setTimeout(checkAndResumeCapture, 300)
     }
     utterance.onerror = () => {
+      window.clearTimeout(backupTimer)
+      activeUtterancesRef.current = activeUtterancesRef.current.filter(u => u !== utterance)
+      if (generation !== ttsGenerationRef.current) return
+      isSpeakingUtteranceRef.current = false
       setIsSpeaking(false)
-      if (isListeningRef.current) {
-        restartSliceRecording()
-      }
+      setTimeout(checkAndResumeCapture, 300)
     }
 
     try {
       window.speechSynthesis.speak(utterance)
     } catch {
+      window.clearTimeout(backupTimer)
+      if (generation === ttsGenerationRef.current) isSpeakingUtteranceRef.current = false
       setIsSpeaking(false)
+      activeUtterancesRef.current = activeUtterancesRef.current.filter(u => u !== utterance)
     }
-  }, [])
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Process turn result
   const handleTurnResult = useCallback((res: ConversationalTurnResponse) => {
@@ -219,8 +246,14 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     }
   }, [shop?.spoken_confirmations, speakText])
 
-  // Submit audio or text
+  // Submit audio or text — the ONLY place that calls the backend voice API
   const submitTurn = useCallback(async (opts: { audio?: Blob; text?: string }) => {
+    // If already processing, queue this turn and return
+    if (isProcessingRef.current) {
+      turnQueueRef.current = opts
+      return
+    }
+    isProcessingRef.current = true
     setError('')
     setIsProcessing(true)
     try {
@@ -235,12 +268,23 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     } catch (err) {
       setError((err as Error).message)
     } finally {
+      isProcessingRef.current = false
       setIsProcessing(false)
+      // Drain any queued turn that arrived while we were busy
+      const queued = turnQueueRef.current
+      turnQueueRef.current = null
+      if (queued) {
+        // Recursive call — will set isProcessingRef again
+        submitTurn(queued)
+      } else {
+        checkAndResumeCapture()
+      }
     }
-  }, [handleTurnResult, session?.id])
+  }, [handleTurnResult, session?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Setup Continuous Web Audio VAD
   const startContinuousListening = async () => {
+    if (isListeningRef.current || isProcessingRef.current || isSpeakingUtteranceRef.current) return
     setError('')
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel()
@@ -276,28 +320,34 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       }
 
       recorder.onstop = async () => {
+        const reason = stopReasonRef.current
         const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
         audioChunksRef.current = []
-        const canSubmit = shouldProcessSliceRef.current && !isSpeakingUtteranceRef.current
         shouldProcessSliceRef.current = false
 
-        if (blob.size > 600 && canSubmit) {
+        // Only submit the audio when VAD detected a real speech turn — not when
+        // TTS suppression or user-stop triggered the recorder.stop()
+        // Very short spoken replies ("UPI", "haan", "cash") can produce a
+        // valid WebM smaller than an arbitrary byte threshold. VAD already
+        // established that this was speech, so upload every non-empty slice.
+        if (reason === 'vad_turn' && blob.size > 0) {
+          // submitTurn will call checkAndResumeCapture when finished
           await submitTurn({ audio: blob })
-        }
-
-        // Restart recording for continuous hands-free listening if still active
-        if (isListeningRef.current && !isSpeakingUtteranceRef.current) {
-          try {
-            if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'inactive') {
-              mediaRecorderRef.current.start()
+        } else {
+          // For tts_suppress: TTS onend will call checkAndResumeCapture after 300 ms.
+          // For user_stop: session is ending, nothing to restart.
+          // For null (edge case): try to resume if appropriate.
+          if (reason !== 'user_stop') {
+            // Let TTS onend handle restart; only resume immediately if not speaking
+            if (!isSpeakingUtteranceRef.current) {
+              checkAndResumeCapture()
             }
-          } catch {
-            // Ignore
           }
         }
       }
 
       recorder.start()
+      isListeningRef.current = true
       setIsListening(true)
 
       // Start VAD monitoring loop
@@ -337,6 +387,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
               silenceStartRef.current = null
               shouldProcessSliceRef.current = true
               if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+                stopReasonRef.current = 'vad_turn'
                 mediaRecorderRef.current.stop()
               }
             }
@@ -346,6 +397,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     } catch {
       setError('Microphone access was denied or not available.')
       setIsListening(false)
+      isListeningRef.current = false
     }
   }
 
@@ -356,6 +408,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
     }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       try {
+        stopReasonRef.current = 'user_stop'
         mediaRecorderRef.current.stop()
       } catch {
         // Ignore
@@ -370,6 +423,7 @@ export function ShopSessionProvider({ children }: { children: React.ReactNode })
       audioContextRef.current = null
     }
     setIsListening(false)
+    isListeningRef.current = false
     setAudioLevel(0)
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel()

@@ -8,12 +8,14 @@ import { Pending } from './pages/Pending'
 import { Reports } from './pages/Reports'
 import { Settings } from './pages/Settings'
 import { Voice } from './pages/Voice'
+import { Login } from './pages/Login'
 
 function App() {
   return (
     <BrowserRouter>
       <ShopSessionProvider>
         <Routes>
+          <Route path="login" element={<Login />} />
           <Route element={<Layout />}>
             <Route index element={<Dashboard />} />
             <Route path="voice" element={<Voice />} />

@@ -95,21 +95,56 @@ def build_confirmation_question(
 ) -> str:
     lang = normalize_lang(language)
     amt_str = format_amount(amount)
+    # A new customer is held as a pending candidate until the shopkeeper
+    # explicitly confirms the entry; it is still part of the read-back.
+    if not customer_name and category and category.startswith("new_cust:"):
+        customer_name = category.split(":", 1)[1]
     cust = customer_name or ("Grahak" if lang == "hindi" else ("Customer" if lang == "english" else "গ্রাহক"))
     supp = supplier_name or ("Supplier" if lang == "english" else "सप्लायर")
     prod = product_name or ("maal" if lang == "hindi" else ("product" if lang == "english" else "পণ্য"))
     qty_str = format_amount(quantity) if quantity else ""
     unit_str = unit or "unit"
 
+    # State 0: Awaiting Amount
+    if conversation_state == "awaiting_amount":
+        if lang == "bengali":
+            return f"কত টাকার {prod} দিলেন?"
+        elif lang == "assamese":
+            return f"কিমান টকাৰ {prod} দিলে?"
+        elif lang == "english":
+            return f"How much did the {prod} cost?"
+        return f"Kitne rupaye ka {prod} diya?"
+
+    # State 0.5: Awaiting Customer
+    if conversation_state == "awaiting_customer":
+        if lang == "bengali":
+            return "উধার কার নামে লিখে রাখব?"
+        elif lang == "assamese":
+            return "বাকী কাৰ নামত লিখিম?"
+        elif lang == "english":
+            return "Under which customer's name should I record the credit?"
+        return "Udhaar kiske naam par darj karna hai?"
+
+    # State 0.6: Awaiting New Customer Confirmation
+    if conversation_state == "awaiting_new_customer":
+        c_disp = cust
+        if lang == "bengali":
+            return f"{c_disp} কি নতুন গ্রাহক? উনাকে কি নতুন খাতা হিসেবে যোগ করব?"
+        elif lang == "assamese":
+            return f"{c_disp} নতুন গ্ৰাহক নেকি? তেওঁৰ নামত নতুন একাউণ্ট খুলিমনে?"
+        elif lang == "english":
+            return f"Is {c_disp} a new customer? Shall I add them to your customer records?"
+        return f"Kya {c_disp} ji naye grahak hain? Kya unka naya khata jod doon?"
+
     # State 1: Awaiting Payment Method
     if conversation_state == "awaiting_payment_method":
         if lang == "bengali":
-            return f"আমি কি {cust}-কে ₹{amt_str} টাকার {prod} বিক্রির এন্ট্রি করব? পেমেন্ট নগদ ছিল নাকি ইউপিআই?"
+            return "পেমেন্ট নগদ নাকি ইউপিআই?"
         elif lang == "assamese":
-            return f"মই {cust}-ক ₹{amt_str} টকাৰ {prod} বিক্ৰীৰ এন্ট্ৰি কৰিমনে? পেমেন্ট নগদ আছিল নে ইউপিআই?"
+            return "পেমেন্ট নগদ আছিল নে ইউপিআই?"
         elif lang == "english":
-            return f"Shall I record selling ₹{amt_str} of {prod} to {cust}? Was payment in cash or UPI?"
-        return f"Kya {cust} ji ko ₹{amt_str} ka {prod} bechne ki entry kar doon? Payment cash tha ya UPI?"
+            return "Was payment in cash or UPI?"
+        return "Payment cash tha ya UPI?"
 
     # State 2: Awaiting Purchase Cost
     if conversation_state == "awaiting_purchase_cost":
@@ -183,9 +218,11 @@ def build_confirmation_question(
     # Default: Hindi / Hinglish
     if t_type == TransactionType.sale:
         if payment_method == "credit":
-            return f"Kya {cust} ji ke naam par ₹{amt_str} ka udhaar darj kar doon?"
+            detail = f"{qty_str} {unit_str} {prod}" if qty_str else prod
+            return f"Kya {cust} ji ke naam par {detail} ka ₹{amt_str} ka udhaar darj kar doon?"
         method_str = "nagad" if payment_method == "cash" else ("UPI se" if payment_method == "upi" else "")
-        return f"Kya {cust} ji ki ₹{amt_str} ki bikri {method_str} darj kar doon?"
+        detail = f"{qty_str} {unit_str} {prod}" if qty_str else prod
+        return f"Kya {cust} ji ko {detail} ki ₹{amt_str} ki bikri {method_str} darj kar doon?"
     elif t_type == TransactionType.payment:
         return f"Kya {cust} ji se ₹{amt_str} ki vasooli darj kar doon?"
     elif t_type == TransactionType.expense:
@@ -269,14 +306,51 @@ def parse_conversational_intent_fallback(transcript: str, pending_txn: Transacti
     cleaned = re.sub(r"[।,?!]", " ", text)
     state = pending_txn.conversation_state if pending_txn else None
 
-    # Check state-specific intents first:
+    # Ambiguous or hesitation patterns must be checked first so they never accidentally confirm/reject
+    ambiguous_patterns = [
+        r"\b(shayad|baad mein|bad mein|dekhenge|dekh lenge|kal|pata nahi|maloom nahi|sochte hain|ruk jao|thahar|maybe|later|not sure|dont know|don't know|later on)\b",
+        r"(হয়তো|পাছত|পাছত চাম|নাজানো|ভাবি চাম)",
+        r"(বোধহয়|পরে|পরে দেখব|জানি না|ভেবে দেখছি)",
+    ]
+    for pat in ambiguous_patterns:
+        if re.search(pat, text):
+            return {"intent": "unknown", "corrected_fields": {}, "reason": "Ambiguous hesitation detected"}
+
+    # Check state-specific intents:
+    # 0. Awaiting amount
+    if state == "awaiting_amount" or (pending_txn and pending_txn.amount is None):
+        # Support Indic numerals (০-৯)
+        indic_digit_map = {'০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4', '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9'}
+        indic_normalized = text
+        for idig, adig in indic_digit_map.items():
+            indic_normalized = indic_normalized.replace(idig, adig)
+
+        word_num_map = {
+            "hazaar": 1000, "hajar": 1000, "হাজাৰ": 1000, "হাজার": 1000, "thousand": 1000, "one thousand": 1000, "ek hazaar": 1000, "ek hajar": 1000, "এক হাজার": 1000, "এক হাজাৰ": 1000,
+            "panch sau": 500, "paanch sau": 500, "panch sho": 500, "পাঁচশ": 500, "পাঁচশো": 500,
+            "char sau": 400, "char sho": 400, "চাৰিশ": 400, "চারশো": 400,
+            "tin sau": 300, "teen sau": 300, "তিনশ": 300, "তিনশো": 300,
+            "do sau": 200, "dui sho": 200, "দুইশ": 200, "দুশ": 200, "দুশো": 200,
+            "dedh sau": 150, "deedh sau": 150, "দেড়শো": 150, "দেৰশ": 150,
+            "sau": 100, "eksho": 100, "ek sau": 100, "এশ": 100, "একশো": 100, "one hundred": 100, "hundred": 100,
+            "pachaas": 50, "pachas": 50, "পঁচাশ": 50, "পঞ্চাশ": 50, "fifty": 50,
+        }
+        for w, val in word_num_map.items():
+            if w in indic_normalized:
+                return {"intent": "provide_amount", "corrected_fields": {"amount": Decimal(str(val))}, "reason": "Provided amount word"}
+        amt_match = re.search(r"(\d+(?:\.\d+)?)", indic_normalized)
+        if amt_match:
+            return {"intent": "provide_amount", "corrected_fields": {"amount": Decimal(amt_match.group(1))}, "reason": "Provided amount"}
+
     # 1. Awaiting payment method
-    if state == "awaiting_payment_method":
-        if re.search(r"\b(upi|online|gpay|phonepe|paytm)\b", text):
+    if state == "awaiting_payment_method" or (pending_txn and pending_txn.payment_method is None):
+        # ASR commonly transcribes UPI as UPA or separates its letters.  Keep
+        # this normalization context-bound so ordinary words are unaffected.
+        if re.search(r"\b(upi|upa|u\s*p\s*[ia]|online|gpay|phonepe|paytm|scanner|qr)\b|यू\s*पी\s*आई", text):
             return {"intent": "provide_payment_method", "corrected_fields": {"payment_method": "upi"}, "reason": "Provided UPI"}
-        elif re.search(r"\b(nagad|cash)\b", text):
+        elif re.search(r"\b(nagad|cash|rokad|haath me|নগদ)\b", text):
             return {"intent": "provide_payment_method", "corrected_fields": {"payment_method": "cash"}, "reason": "Provided cash"}
-        elif re.search(r"\b(udhaar|baaki|baki|credit)\b", text):
+        elif re.search(r"\b(udhaar|baaki|baki|credit|khata|বাকী|বাকি)\b", text):
             return {"intent": "provide_payment_method", "corrected_fields": {"payment_method": "credit"}, "reason": "Provided credit"}
         elif re.search(r"\b(bank|cheque|neft)\b", text):
             return {"intent": "provide_payment_method", "corrected_fields": {"payment_method": "bank"}, "reason": "Provided bank"}
@@ -292,6 +366,36 @@ def parse_conversational_intent_fallback(transcript: str, pending_txn: Transacti
         amt_match = re.search(r"(\d+(?:\.\d+)?)", text)
         if amt_match:
             return {"intent": "provide_selling_price", "corrected_fields": {"selling_price": Decimal(amt_match.group(1))}, "reason": "Provided selling price"}
+
+    # Correction with amount (e.g., "Nahi, 150 rupaye", "Nahi 200", "150 rupaye")
+    has_amount_correction = bool(re.search(r"\b(\d+)\s*(rupaye|rs|rupee|taka|tok|টকা|টাকা)?\b", text))
+    if re.search(r"\b(nahi|no|na|নহয়|না)\b", text) and has_amount_correction:
+        num = re.search(r"\b(\d+)\b", text)
+        if num:
+            return {
+                "intent": "correct",
+                "corrected_fields": {"amount": Decimal(num.group(1))},
+                "reason": "Correction with negation prefix",
+            }
+
+    # Correction of payment method.  Check the replacement that follows the
+    # negation first: "UPI nahi, cash" must not be classified as UPI merely
+    # because that word appears first.
+    if re.search(r"\b(?:upi|upa)\s+(?:nahi|nahin|no)\s*,?\s*(?:cash|nagad|rokad)\b", text):
+        return {"intent": "correct", "corrected_fields": {"payment_method": "cash"}, "reason": "Correction to cash"}
+    if re.search(r"\b(?:cash|nagad|rokad)\s+(?:nahi|nahin|no)\s*,?\s*(?:upi|upa)\b", text):
+        return {"intent": "correct", "corrected_fields": {"payment_method": "upi"}, "reason": "Correction to UPI"}
+    if "upi" in text and ("nahi" in text or "cash" in text or "না" in text or "নহয়" in text):
+        return {"intent": "correct", "corrected_fields": {"payment_method": "upi"}, "reason": "Correction to UPI"}
+    if "cash" in text and ("nahi" in text or "upi" in text or "না" in text or "নহয়" in text):
+        return {"intent": "correct", "corrected_fields": {"payment_method": "cash"}, "reason": "Correction to cash"}
+
+    # Correction of customer name (e.g. "Ramesh nahi, Suresh", "Suresh ke naam pe", "Suresh ko")
+    cust_corr = re.search(r"(?:nahi|not|নয়|নহয়)?\s*,?\s*([A-Z\u0900-\u097F][a-zA-Z\u0900-\u097F]{2,15})\s+(?:ji|ke\s+naam|ko|er\s+naam|r\s+nam)", transcript)
+    if cust_corr:
+        cand_cust = cust_corr.group(1).strip()
+        if cand_cust.lower() not in {"cash", "upi", "credit", "maal", "stock", "rupaye", "rupees", "taka"}:
+            return {"intent": "correct", "corrected_fields": {"customer_name": cand_cust}, "reason": "Customer name correction detected"}
 
     # Affirmative patterns: "haan", "kar do", "theek hai", "yes", etc.
     affirmative_patterns = [
@@ -316,22 +420,6 @@ def parse_conversational_intent_fallback(transcript: str, pending_txn: Transacti
         r"(না|করো না|বাতিল|দরকার নেই)",
         r"(নহয়|নকৰিবা|বাতিল)",
     ]
-    has_amount_correction = bool(re.search(r"\b(\d+)\s*(rupaye|rs|rupee|taka|tok|টকা|টাকা)?\b", text))
-    if re.search(r"\b(nahi|no|na)\b", text) and has_amount_correction:
-        num = re.search(r"\b(\d+)\b", text)
-        if num:
-            return {
-                "intent": "correct",
-                "corrected_fields": {"amount": Decimal(num.group(1))},
-                "reason": "Correction with negation prefix",
-            }
-
-    # Correction of payment method ("cash nahi, upi")
-    if "upi" in text and ("nahi" in text or "cash" in text):
-        return {"intent": "correct", "corrected_fields": {"payment_method": "upi"}, "reason": "Correction to UPI"}
-    if "cash" in text and ("nahi" in text or "upi" in text):
-        return {"intent": "correct", "corrected_fields": {"payment_method": "cash"}, "reason": "Correction to cash"}
-
     for pat in rejection_patterns:
         if re.search(pat, text):
             return {"intent": "reject", "corrected_fields": {}, "reason": "Rejection phrase recognized"}
@@ -340,15 +428,21 @@ def parse_conversational_intent_fallback(transcript: str, pending_txn: Transacti
     repeat_patterns = [
         r"\b(dobara|phir se|fir se|kya tha|sunao|repeat|say again|what was it)\b",
         r"(আবার বলো|পুনরায় বলো)",
-        r"(আকৌ কোৱা)",
+        r"(আকৌ কোৱা|আকৌ কওক)",
     ]
     for pat in repeat_patterns:
         if re.search(pat, text):
             return {"intent": "repeat", "corrected_fields": {}, "reason": "Repeat phrase recognized"}
 
-    # Correction with amount
+    # Correction or direct amount given
     num_match = re.search(r"\b(\d+)\b", text)
     if num_match:
+        if pending_txn and pending_txn.amount is None:
+            return {
+                "intent": "provide_amount",
+                "corrected_fields": {"amount": Decimal(num_match.group(1))},
+                "reason": "Detected number for missing amount",
+            }
         return {
             "intent": "correct",
             "corrected_fields": {"amount": Decimal(num_match.group(1))},
@@ -357,6 +451,36 @@ def parse_conversational_intent_fallback(transcript: str, pending_txn: Transacti
 
     # Ambiguous or unknown
     return {"intent": "unknown", "corrected_fields": {}, "reason": "Ambiguous response"}
+
+
+def _explicit_pending_response(transcript: str, pending_txn: Transaction) -> dict[str, Any] | None:
+    """Resolve unmistakable short replies before an LLM can lose turn context."""
+    text = transcript.lower().strip()
+    if pending_txn.conversation_state == "awaiting_payment_method":
+        if re.search(r"\b(upi|upa|u\s*p\s*[ia])\b|यू\s*पी\s*आई", text):
+            return {"intent": "provide_payment_method", "corrected_fields": {"payment_method": "upi"}, "reason": "Contextual UPI ASR normalization"}
+
+    negatives = (r"\b(nahi|nahin|no|cancel|mat karo|reject|stop)\b", r"(ना|नहीं|नहि|বাতিল|নহয়)")
+    if any(re.search(pattern, text) for pattern in negatives):
+        return None  # corrections/rejections must be interpreted, never forced to confirm
+    affirmatives = (
+        r"\b(haan|han|haa|ha|kar do|kardo|kar d[o|e]|ji|bilkul|theek hai|thik hai|yes|yeah|confirm)\b",
+        r"(हाँ|हां|हा|हाँ कर दो|कर दो|जी|बिल्कुल|ठीक है)",
+    )
+    if pending_txn.conversation_state == "awaiting_confirmation" and any(re.search(pattern, text) for pattern in affirmatives):
+        return {"intent": "confirm", "corrected_fields": {}, "reason": "Explicit confirmation of complete pending entry"}
+    return None
+
+
+def _required_conversation_state(txn: Transaction) -> str | None:
+    """Return the next missing requirement without discarding prior fields."""
+    if txn.type in {TransactionType.sale, TransactionType.expense, TransactionType.purchase, TransactionType.payment} and txn.amount is None:
+        return "awaiting_amount"
+    if txn.type == TransactionType.sale and not txn.payment_method:
+        return "awaiting_payment_method"
+    if txn.type == TransactionType.sale and txn.payment_method == "credit" and not txn.customer_id and not (txn.category or "").startswith("new_cust:"):
+        return "awaiting_customer"
+    return None
 
 
 def fallback_extract_proposal(transcript: str, language: str | None = None) -> ExtractedProposal:
@@ -396,15 +520,15 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
         t_type = TransactionType.sale
 
     # Payment method detection
-    if re.search(r"\b(udhaar|baaki|baki|credit)\b", t_lower):
+    if re.search(r"\b(udhaar|baaki|baki|credit)\b|(বাকী|বাকি|উধাৰ)", t_lower):
         payment_method = "credit"
-    elif re.search(r"\b(upi|gpay|phonepe|paytm|online)\b", t_lower):
+    # Whisper can render UPI as "UPA" or as spaced Devanagari letters.  These
+    # variants are only interpreted as a payment method in a transaction.
+    elif re.search(r"\b(upi|upa|u\s*p\s*[ia]|gpay|phonepe|paytm|online)\b|(ইউপিআই|ইউ পি আই|ইউপিএ|यू\s*पी\s*आई)", t_lower):
         payment_method = "upi"
-    elif re.search(r"\b(bank|cheque|neft)\b", t_lower):
+    elif re.search(r"\b(bank|cheque|neft)\b|(বেংক|ব্যাংক)", t_lower):
         payment_method = "bank"
-    elif re.search(r"\b(nagad|cash)\b", t_lower):
-        payment_method = "cash"
-    elif t_type == TransactionType.sale and re.search(r"\b(becha|diya|sold|bikri)\b", t_lower):
+    elif re.search(r"\b(nagad|cash)\b|(নগদ|নগদে|নকদ|ক্যাশ)", t_lower):
         payment_method = "cash"
 
     # Amount extraction
@@ -417,12 +541,27 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
         except Exception:
             pass
     elif not is_stock_addition:
-        num_without_unit = re.search(r"\b(\d+(?:\.\d+)?)\b(?!\s*(?:kg|kilo|packet|litre|piece|pcs|pkt)\b)", t_lower)
-        if num_without_unit:
-            try:
-                amount = Decimal(num_without_unit.group(1))
-            except Exception:
-                pass
+        word_amounts = [
+            (r"\b(paanch\s*sau|panch\s*sau|panch\s*sho)\b|(পাঁচশ|পাঁচশো|500)", 500),
+            (r"\b(char\s*sau|char\s*sho)\b|(চাৰিশ|চারশো|400)", 400),
+            (r"\b(teen\s*sau|tin\s*sho)\b|(তিনশ|তিনশো|300)", 300),
+            (r"\b(dhai\s*sau|arhai\s*sho)\b|(আঢ়ৈশ|আড়াইশো|250)", 250),
+            (r"\b(do\s*sau|dui\s*sho)\b|(দুশ|দুশো|200)", 200),
+            (r"\b(dedh\s*sau|deedh\s*sau|der\s*sho)\b|(দেড়শো|দেৰশ|150)", 150),
+            (r"\b(ek\s*sau|sau|eksho|ek\s*sho)\b|(এশ|একশো|100)", 100),
+            (r"\b(pachaas|pachas)\b|(পঞ্চাশ|50)", 50),
+        ]
+        for pat, val in word_amounts:
+            if re.search(pat, t_lower):
+                amount = Decimal(val)
+                break
+        if amount is None:
+            num_without_unit = re.search(r"\b(\d+(?:\.\d+)?)\b(?!\s*(?:kg|kilo|packet|litre|piece|pcs|pkt)\b)", t_lower)
+            if num_without_unit:
+                try:
+                    amount = Decimal(num_without_unit.group(1))
+                except Exception:
+                    pass
 
     # Supplier Name extraction
     supplier_name = None
@@ -439,10 +578,12 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
         "Ramesh", "Suresh", "Anita", "Rajesh", "Priya", "Vikram",
         "Sunita", "Manoj", "Pooja", "Deepak", "Geeta", "Amit",
         "Babita", "Rahim", "Gupta", "Sharma", "Verma", "Patel", "Singh", "Yadav", "Kumar", "Shah", "Khan",
+        "ৰাজেশ", "রাজেশ", "ৰমেশ", "রমেশ", "ৰাহিম", "রহিম", "সুৰেশ", "সুরেশ", "অনিতা", "প্ৰিয়া", "প্রিয়া",
+        "সুনীতা", "সুনিতা", "বিক্ৰম", "বিক্রম", "মনোজ", "দীপক", "অমিত", "বাবিতা", "পূজা", "গীতা",
     ]
     if not supplier_name:
         for name in known_names:
-            if re.search(rf"\b{name}\b", text, re.IGNORECASE):
+            if name in text:
                 customer_name = name
                 break
         if not customer_name:
@@ -461,20 +602,33 @@ def fallback_extract_proposal(transcript: str, language: str | None = None) -> E
         "Soap", "Bath Soap", "Sabun", "Detergent", "Washing Powder",
         "Toothpaste", "Haldi", "Mirch", "Marie Gold Biscuits", "Biscuit",
         "Maggi", "Ghee", "Desi Ghee", "Taaza Milk", "Milk", "Garam Masala",
+        "চাউল", "চাল", "চেনি", "চিনি", "ডাল", "তেল", "গাখীৰ", "দুধ", "নিমখ", "লবণ", "আটা", "চাবোন", "সাবান", "চা",
     ]
     for prod in known_prods:
-        if re.search(rf"\b{prod}\b", text, re.IGNORECASE):
+        if prod.lower() in t_lower:
             product_name = prod
             break
 
     # Quantity extraction
     quantity = None
-    qty_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:kg|kilo|packet|litre|piece|pcs|pkt)\b", t_lower)
-    if qty_match:
-        try:
-            quantity = Decimal(qty_match.group(1))
-        except Exception:
-            pass
+    indic_quantities = [
+        (r"(?:পাঁচ|5|paanch)\s*(?:কেজি|কেজী|কেচি|kg|kilo|litre|লিটার|লিতাৰ|packet|প্যাকেট)", 5),
+        (r"(?:চাৰি|চার|4|char)\s*(?:কেজি|কেজী|কেচি|kg|kilo|litre|লিটার|লিতাৰ|packet|প্যাকেট)", 4),
+        (r"(?:তিন|3|teen)\s*(?:কেজি|কেজী|কেচি|kg|kilo|litre|লিটার|লিতাৰ|packet|প্যাকেট)", 3),
+        (r"(?:দুই|2|do)\s*(?:কেজি|কেজী|কেচি|kg|kilo|litre|লিটার|লিতাৰ|packet|প্যাকেট)", 2),
+        (r"(?:এক|1|ek)\s*(?:কেজি|কেজী|কেচি|kg|kilo|litre|লিটার|লিতাৰ|packet|প্যাকেট)", 1),
+    ]
+    for pat, q in indic_quantities:
+        if re.search(pat, t_lower):
+            quantity = Decimal(q)
+            break
+    if not quantity:
+        qty_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:kg|kilo|packet|litre|piece|pcs|pkt|কেজি|কেজী|কেচি|পেকেট|প্যাকেট|লিতাৰ|লিটার)\b", t_lower)
+        if qty_match:
+            try:
+                quantity = Decimal(qty_match.group(1))
+            except Exception:
+                pass
     elif is_stock_addition and not amount:
         lone_num = re.search(r"\b(\d+(?:\.\d+)?)\b", t_lower)
         if lone_num:
@@ -520,20 +674,39 @@ async def interpret_conversational_intent(
     pending_txn: Transaction | None,
     language: str | None,
 ) -> dict[str, Any]:
+    # Short replies are where an LLM is most likely to lose the question that
+    # preceded them.  Resolve deterministic, context-bound answers first and
+    # reserve the model for genuinely open-ended corrections.
+    fallback = parse_conversational_intent_fallback(transcript, pending_txn)
+    if fallback["intent"] != "unknown":
+        return fallback
+
     key = get_settings().groq_api_key
     if not key or not pending_txn:
-        return parse_conversational_intent_fallback(transcript, pending_txn)
+        return fallback
 
+    prod_label = pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else "maal"
     sys_prompt = (
-        "You are an assistant for an Indian Kirana shopkeeper bookkeeping app. "
-        "The shopkeeper was just presented with a proposed transaction awaiting confirmation: "
-        f"Type: {pending_txn.type}, Amount: ₹{pending_txn.amount}, "
-        f"Customer: {pending_txn.customer.name if pending_txn.customer else 'None'}, "
-        f"Method: {pending_txn.payment_method}, State: {pending_txn.conversation_state}. "
-        "Now the shopkeeper speaks in Hindi, Bengali, Assamese, or English. "
-        "Categorize their intent: 'confirm' (yes/ok), 'reject' (no/cancel), "
-        "'provide_payment_method' (cash/upi/credit), 'provide_cost' (number for cost), "
-        "'provide_selling_price' (number for selling price), 'correct' (change field), 'repeat', 'unknown'. "
+        "You are an assistant for an Indian Kirana shopkeeper bookkeeping app (HisabVani). "
+        "The shopkeeper was just presented with a transaction or question awaiting response:\n"
+        f"- Type: {pending_txn.type}\n"
+        f"- Amount: ₹{pending_txn.amount if pending_txn.amount is not None else 'MISSING'}\n"
+        f"- Customer: {pending_txn.customer.name if pending_txn.customer else 'None'}\n"
+        f"- Product: {prod_label}\n"
+        f"- Payment Method: {pending_txn.payment_method if pending_txn.payment_method else 'MISSING'}\n"
+        f"- State: {pending_txn.conversation_state}\n"
+        f"- Clarification Needed: {pending_txn.clarification_needed}\n\n"
+        "The shopkeeper speaks in Hindi, Bengali, Assamese, or English.\n"
+        "Determine their intent according to what was asked:\n"
+        "- 'provide_amount': Providing missing amount (e.g., '100 rupaye', 'sau rupaye', '100', 'একশো টাকা', 'এশ টকা') -> set corrected_fields: {'amount': number}\n"
+        "- 'provide_payment_method': Providing payment method (e.g., 'UPI', 'cash', 'nagad', 'নগদ', 'udhaar') -> set corrected_fields: {'payment_method': 'upi'|'cash'|'credit'|'bank'}\n"
+        "- 'provide_cost': Number for restock purchase cost\n"
+        "- 'provide_selling_price': Number for selling price\n"
+        "- 'correct': Changing a value (e.g., 'Nahi, 150 rupaye' -> set corrected_fields: {'amount': 150}; 'Ramesh nahi, Suresh' -> set corrected_fields: {'customer_name': 'Suresh'})\n"
+        "- 'confirm': Affirmative confirmation (e.g., 'haan', 'kar do', 'theek hai', 'yes', 'হয়', 'হ্যাঁ', 'ok', 'pakka')\n"
+        "- 'reject': Explicit cancellation/rejection (e.g., 'nahi', 'mat karo', 'cancel', 'না', 'নহয়', 'chhor do')\n"
+        "- 'repeat': Asking to repeat (e.g., 'dobara batao', 'repeat', 'phir se bolo', 'আকৌ কোৱা', 'আবার বলো')\n"
+        "- 'unknown': Ambiguous, hesitation, irrelevant, or unclear (e.g., 'shayad baad mein', 'pata nahi', 'dekhenge') -> NEVER guess or confirm.\n\n"
         "Return strict JSON: {\"intent\": \"...\", \"corrected_fields\": {}, \"explanation\": \"...\"}"
     )
 
@@ -570,17 +743,90 @@ async def handle_conversational_turn(
     language: str | None = None,
     session_id: int | None = None,
 ) -> dict[str, Any]:
+    # Load the pending entry before touching audio.  A silent/short VAD slice
+    # must be able to repeat the existing question; previously this branch
+    # referenced an uninitialised local and was surfaced to the browser as 503.
+    pending_txn: Transaction | None = None
+    if pending_transaction_id:
+        pending_txn = db.scalar(
+            select(Transaction).where(Transaction.id == pending_transaction_id, Transaction.shop_id == shop.id)
+        )
+
     # 1. Obtain transcript
     transcript = ""
-    detected_lang = language or shop.preferred_language or "Hindi"
+    # Determine if user explicitly selected language
+    user_explicit = None
+    if language and language.lower().strip() not in {"auto", "detect", "auto-detect", "unknown", ""}:
+        user_explicit = language
+    elif shop.preferred_language and shop.preferred_language.lower().strip() not in {"auto", "detect", "auto-detect", "unknown", ""}:
+        user_explicit = shop.preferred_language
+
+    detected_lang = user_explicit or "Hindi"
 
     if audio:
         try:
-            stt_res = await groq_service.transcribe(audio)
+            content = await audio.read()
+            # Do not discard short acknowledgements; Whisper receives the
+            # actual recording and is the authority on whether speech exists.
+            if not content or len(content) < 8:
+                # Empty or too small audio slice (e.g. ambient silence or VAD blip)
+                prompt_msg = (
+                    build_confirmation_question(
+                        pending_txn.type, pending_txn.amount,
+                        pending_txn.customer.name if pending_txn.customer else None,
+                        pending_txn.supplier.name if pending_txn.supplier else None,
+                        pending_txn.category, pending_txn.payment_method,
+                        pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                        pending_txn.items[0].quantity if pending_txn.items else None,
+                        pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                        pending_txn.conversation_state, detected_lang,
+                    )
+                    if pending_txn
+                    else build_clarification_response("Awaaz saaf nahi aayi. Kripya dobara kahein.", detected_lang)
+                )
+                return {
+                    "transcript": "",
+                    "language": detected_lang,
+                    "intent": "no_speech",
+                    "status": "needs_clarification" if (pending_txn and pending_txn.clarification_needed) else ("awaiting_confirmation" if pending_txn else "needs_clarification"),
+                    "conversation_state": pending_txn.conversation_state if pending_txn else None,
+                    "prompt_message": prompt_msg,
+                    "transaction": serialize_transaction(pending_txn) if pending_txn else None,
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
+
+            # Reset cursor for transcribe
+            await audio.seek(0)
+            stt_res = await groq_service.transcribe(audio, language=user_explicit)
             transcript = stt_res["transcript"]
-            if stt_res.get("language") and stt_res["language"] != "unknown":
+            if not user_explicit and stt_res.get("language") and stt_res["language"] != "unknown":
                 detected_lang = stt_res["language"]
-        except HTTPException:
+        except HTTPException as exc:
+            if exc.status_code == 422 and "speech" in exc.detail.lower():
+                prompt_msg = (
+                    build_confirmation_question(
+                        pending_txn.type, pending_txn.amount,
+                        pending_txn.customer.name if pending_txn.customer else None,
+                        pending_txn.supplier.name if pending_txn.supplier else None,
+                        pending_txn.category, pending_txn.payment_method,
+                        pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                        pending_txn.items[0].quantity if pending_txn.items else None,
+                        pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                        pending_txn.conversation_state, detected_lang,
+                    )
+                    if pending_txn
+                    else build_clarification_response("Awaaz saaf nahi aayi. Kripya dobara kahein.", detected_lang)
+                )
+                return {
+                    "transcript": "",
+                    "language": detected_lang,
+                    "intent": "no_speech",
+                    "status": "needs_clarification" if (pending_txn and pending_txn.clarification_needed) else ("awaiting_confirmation" if pending_txn else "needs_clarification"),
+                    "conversation_state": pending_txn.conversation_state if pending_txn else None,
+                    "prompt_message": prompt_msg,
+                    "transaction": serialize_transaction(pending_txn) if pending_txn else None,
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
             raise
         except Exception as exc:
             raise HTTPException(503, f"Transcription service unavailable: {exc}") from exc
@@ -590,51 +836,193 @@ async def handle_conversational_turn(
         raise HTTPException(422, "Either audio file or text transcript is required")
 
     if not transcript:
-        raise HTTPException(422, "No speech or text provided")
-
-    # 2. Check pending transaction
-    pending_txn: Transaction | None = None
-    if pending_transaction_id:
-        pending_txn = db.scalar(
-            select(Transaction).where(Transaction.id == pending_transaction_id, Transaction.shop_id == shop.id)
+        # Check pending transaction first
+        if pending_transaction_id:
+            pending_txn = db.scalar(
+                select(Transaction).where(Transaction.id == pending_transaction_id, Transaction.shop_id == shop.id)
+            )
+        prompt_msg = (
+            build_confirmation_question(
+                pending_txn.type, pending_txn.amount,
+                pending_txn.customer.name if pending_txn.customer else None,
+                pending_txn.supplier.name if pending_txn.supplier else None,
+                pending_txn.category, pending_txn.payment_method,
+                pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                pending_txn.items[0].quantity if pending_txn.items else None,
+                pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                pending_txn.conversation_state, detected_lang,
+            )
+            if pending_txn
+            else build_clarification_response("Awaaz sunai nahi di. Kripya dobara bole.", detected_lang)
         )
+        return {
+            "transcript": "",
+            "language": detected_lang,
+            "intent": "no_speech",
+            "status": "needs_clarification" if (pending_txn and pending_txn.clarification_needed) else ("awaiting_confirmation" if pending_txn else "needs_clarification"),
+            "conversation_state": pending_txn.conversation_state if pending_txn else None,
+            "prompt_message": prompt_msg,
+            "transaction": serialize_transaction(pending_txn) if pending_txn else None,
+            "ai_configured": bool(get_settings().groq_api_key),
+        }
 
     # -------------------------------------------------------------
     # CASE A: Follow-up on an existing pending transaction
     # -------------------------------------------------------------
+    # A duplicate confirmation can arrive from a repeated tap, a queued audio
+    # segment, or a network retry.  Never turn it into a new proposal and
+    # never commit it again; report the already-final state instead.
+    if pending_txn and pending_txn.status == TransactionStatus.confirmed:
+        already_recorded = {
+            "hindi": "Yeh entry pehle hi darj ho chuki hai.",
+            "bengali": "এই এন্ট্রি আগেই নথিভুক্ত হয়েছে।",
+            "assamese": "এই এণ্ট্ৰি আগতেই লিপিবদ্ধ কৰা হৈছে।",
+            "english": "This entry was already recorded.",
+        }.get(normalize_lang(detected_lang), "Yeh entry pehle hi darj ho chuki hai.")
+        return {
+            "transcript": transcript,
+            "language": detected_lang,
+            "intent": "confirm",
+            "status": "confirmed",
+            "conversation_state": "confirmed",
+            "prompt_message": already_recorded,
+            "transaction": serialize_transaction(pending_txn),
+            "ai_configured": bool(get_settings().groq_api_key),
+        }
+
+    if pending_txn and pending_txn.status == TransactionStatus.rejected:
+        return {
+            "transcript": transcript,
+            "language": detected_lang,
+            "intent": "reject",
+            "status": "rejected",
+            "conversation_state": "rejected",
+            "prompt_message": build_rejected_response(detected_lang),
+            "transaction": serialize_transaction(pending_txn),
+            "ai_configured": bool(get_settings().groq_api_key),
+        }
+
     if pending_txn and pending_txn.status == TransactionStatus.pending:
-        analysis = await interpret_conversational_intent(transcript, pending_txn, detected_lang)
+        analysis = _explicit_pending_response(transcript, pending_txn) or await interpret_conversational_intent(transcript, pending_txn, detected_lang)
         intent = analysis.get("intent", "unknown")
         corrected_fields = analysis.get("corrected_fields", {})
+
+        # Step 0: User provides amount when asked
+        if intent == "provide_amount":
+            amt = corrected_fields.get("amount")
+            if amt is not None:
+                pending_txn.amount = Decimal(str(amt))
+
+            next_state = _required_conversation_state(pending_txn)
+            if next_state:
+                pending_txn.conversation_state = next_state
+                pending_txn.clarification_needed = True
+                db.commit()
+                prompt_msg = build_confirmation_question(
+                    pending_txn.type, pending_txn.amount,
+                    pending_txn.customer.name if pending_txn.customer else None,
+                    pending_txn.supplier.name if pending_txn.supplier else None,
+                    pending_txn.category, pending_txn.payment_method,
+                    pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                    pending_txn.items[0].quantity if pending_txn.items else None,
+                    pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                    next_state, detected_lang,
+                )
+                return {
+                    "transcript": transcript,
+                    "language": detected_lang,
+                    "intent": "provide_amount",
+                    "status": "needs_clarification",
+                    "conversation_state": next_state,
+                    "prompt_message": prompt_msg,
+                    "transaction": serialize_transaction(pending_txn),
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
+            else:
+                pending_txn.conversation_state = "awaiting_confirmation"
+                pending_txn.clarification_needed = False
+                db.commit()
+                prompt_msg = build_confirmation_question(
+                    pending_txn.type, pending_txn.amount,
+                    pending_txn.customer.name if pending_txn.customer else None,
+                    pending_txn.supplier.name if pending_txn.supplier else None,
+                    pending_txn.category, pending_txn.payment_method,
+                    pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                    pending_txn.items[0].quantity if pending_txn.items else None,
+                    pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                    "awaiting_confirmation", detected_lang,
+                )
+                return {
+                    "transcript": transcript,
+                    "language": detected_lang,
+                    "intent": "provide_amount",
+                    "status": "awaiting_confirmation",
+                    "conversation_state": "awaiting_confirmation",
+                    "prompt_message": prompt_msg,
+                    "transaction": serialize_transaction(pending_txn),
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
 
         # Step 1: User provides payment method when asked
         if intent == "provide_payment_method":
             p_method = corrected_fields.get("payment_method") or "cash"
             pending_txn.payment_method = p_method
-            pending_txn.conversation_state = "awaiting_confirmation"
-            pending_txn.clarification_needed = False
-            db.commit()
 
-            amt_str = format_amount(pending_txn.amount)
-            m_label = p_method.upper()
-            prompt_msg = f"{amt_str} rupaye {m_label} se mile. Kya main ise darj kar doon?"
-            return {
-                "transcript": transcript,
-                "language": detected_lang,
-                "intent": "provide_payment_method",
-                "status": "awaiting_confirmation",
-                "conversation_state": "awaiting_confirmation",
-                "prompt_message": prompt_msg,
-                "transaction": serialize_transaction(pending_txn),
-                "ai_configured": bool(get_settings().groq_api_key),
-            }
+            next_state = _required_conversation_state(pending_txn)
+            if next_state:
+                pending_txn.conversation_state = next_state
+                pending_txn.clarification_needed = True
+                db.commit()
+                prompt_msg = build_confirmation_question(
+                    pending_txn.type, pending_txn.amount,
+                    pending_txn.customer.name if pending_txn.customer else None,
+                    pending_txn.supplier.name if pending_txn.supplier else None,
+                    pending_txn.category, pending_txn.payment_method,
+                    pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                    pending_txn.items[0].quantity if pending_txn.items else None,
+                    pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                    next_state, detected_lang,
+                )
+                return {
+                    "transcript": transcript,
+                    "language": detected_lang,
+                    "intent": "provide_payment_method",
+                    "status": "needs_clarification",
+                    "conversation_state": next_state,
+                    "prompt_message": prompt_msg,
+                    "transaction": serialize_transaction(pending_txn),
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
+            else:
+                pending_txn.conversation_state = "awaiting_confirmation"
+                pending_txn.clarification_needed = False
+                db.commit()
+                prompt_msg = build_confirmation_question(
+                    pending_txn.type, pending_txn.amount,
+                    pending_txn.customer.name if pending_txn.customer else None,
+                    pending_txn.supplier.name if pending_txn.supplier else None,
+                    pending_txn.category, pending_txn.payment_method,
+                    pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                    pending_txn.items[0].quantity if pending_txn.items else None,
+                    pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
+                    "awaiting_confirmation", detected_lang,
+                )
+                return {
+                    "transcript": transcript,
+                    "language": detected_lang,
+                    "intent": "provide_payment_method",
+                    "status": "awaiting_confirmation",
+                    "conversation_state": "awaiting_confirmation",
+                    "prompt_message": prompt_msg,
+                    "transaction": serialize_transaction(pending_txn),
+                    "ai_configured": bool(get_settings().groq_api_key),
+                }
 
         # Step 2: User provides purchase cost for stock addition
         if intent == "provide_cost":
             cost = corrected_fields.get("cost")
             if cost:
                 pending_txn.amount = Decimal(str(cost))
-                # Compute unit cost if item has quantity
                 if pending_txn.items and pending_txn.items[0].quantity:
                     unit_c = Decimal(str(cost)) / Decimal(str(pending_txn.items[0].quantity))
                     pending_txn.items[0].unit_price = unit_c
@@ -681,6 +1069,19 @@ async def handle_conversational_turn(
 
         # Step 4: Affirmative Confirmation
         if intent == "confirm":
+            if pending_txn.category and pending_txn.category.startswith("new_cust:"):
+                cand_name = pending_txn.category.split(":", 1)[1]
+                new_cust = Customer(shop_id=shop.id, name=cand_name)
+                db.add(new_cust)
+                db.commit()
+                db.refresh(new_cust)
+                pending_txn.customer_id = new_cust.id
+                pending_txn.category = None
+                pending_txn.clarification_needed = False
+                pending_txn.conversation_state = "awaiting_confirmation"
+                db.commit()
+                db.refresh(pending_txn)
+
             if pending_txn.clarification_needed:
                 prompt_msg = build_clarification_response(
                     "Pehle zaroori jaankari saaf karein, fir confirm karein.", detected_lang
@@ -690,17 +1091,17 @@ async def handle_conversational_turn(
                     "language": detected_lang,
                     "intent": "clarify",
                     "status": "needs_clarification",
+                    "conversation_state": pending_txn.conversation_state,
                     "prompt_message": prompt_msg,
                     "transaction": serialize_transaction(pending_txn),
                     "ai_configured": bool(get_settings().groq_api_key),
                 }
 
-            # If selling price was staged in category
             if pending_txn.category and pending_txn.category.startswith("selling_price:"):
                 sp_val = Decimal(pending_txn.category.split(":")[1])
                 for it in pending_txn.items:
                     if it.product:
-                        it.product.selling_price = sp_price = sp_val
+                        it.product.selling_price = sp_val
                         if it.unit_price:
                             it.product.cost_price = it.unit_price
 
@@ -711,6 +1112,7 @@ async def handle_conversational_turn(
                 "language": detected_lang,
                 "intent": "confirm",
                 "status": "confirmed",
+                "conversation_state": "confirmed",
                 "prompt_message": spoken_resp,
                 "transaction": serialize_transaction(confirmed_txn),
                 "ai_configured": bool(get_settings().groq_api_key),
@@ -725,6 +1127,7 @@ async def handle_conversational_turn(
                 "language": detected_lang,
                 "intent": "reject",
                 "status": "rejected",
+                "conversation_state": "rejected",
                 "prompt_message": spoken_resp,
                 "transaction": serialize_transaction(rejected_txn),
                 "ai_configured": bool(get_settings().groq_api_key),
@@ -740,15 +1143,42 @@ async def handle_conversational_turn(
                     pass
 
             if "customer_name" in corrected_fields:
-                c_name = corrected_fields["customer_name"]
+                c_name = corrected_fields["customer_name"].strip()
+                clean_c = re.sub(r"\b(ji|sahab|saab|bhai|bhaiya|da|didi)\b", "", c_name, flags=re.IGNORECASE).strip()
                 c_match = db.scalar(
-                    select(Customer).where(Customer.shop_id == shop.id, Customer.name.ilike(f"%{c_name}%"))
+                    select(Customer).where(Customer.shop_id == shop.id, (Customer.name.ilike(f"%{c_name}%")) | (Customer.name.ilike(f"%{clean_c}%")))
                 )
                 if c_match:
                     update_data["customer_id"] = c_match.id
+                    update_data["category"] = None
+                else:
+                    new_cust = Customer(shop_id=shop.id, name=clean_c or c_name)
+                    db.add(new_cust)
+                    db.commit()
+                    db.refresh(new_cust)
+                    update_data["customer_id"] = new_cust.id
+                    update_data["category"] = None
 
             if "payment_method" in corrected_fields:
                 update_data["payment_method"] = corrected_fields["payment_method"]
+
+            # Apply corrections first, then preserve any still-missing
+            # requirement (for example an amount correction must not silently
+            # clear a missing payment method).
+            candidate_amount = update_data.get("amount", pending_txn.amount)
+            candidate_method = update_data.get("payment_method", pending_txn.payment_method)
+            candidate_customer = update_data.get("customer_id", pending_txn.customer_id)
+            candidate_category = update_data.get("category", pending_txn.category) or ""
+            if pending_txn.type in {TransactionType.sale, TransactionType.expense, TransactionType.purchase, TransactionType.payment} and candidate_amount is None:
+                next_state = "awaiting_amount"
+            elif pending_txn.type == TransactionType.sale and not candidate_method:
+                next_state = "awaiting_payment_method"
+            elif pending_txn.type == TransactionType.sale and candidate_method == "credit" and not candidate_customer and not candidate_category.startswith("new_cust:"):
+                next_state = "awaiting_customer"
+            else:
+                next_state = None
+            update_data["clarification_needed"] = bool(next_state)
+            update_data["conversation_state"] = next_state or "awaiting_confirmation"
 
             if update_data:
                 updated_txn = update_transaction(db, shop, pending_txn.id, TransactionUpdate(**update_data))
@@ -762,18 +1192,25 @@ async def handle_conversational_turn(
                 updated_txn.supplier.name if updated_txn.supplier else None,
                 updated_txn.category,
                 updated_txn.payment_method,
-                None,
-                None,
-                None,
+                updated_txn.items[0].product.name if updated_txn.items and updated_txn.items[0].product else None,
+                updated_txn.items[0].quantity if updated_txn.items else None,
+                updated_txn.items[0].product.unit if updated_txn.items and updated_txn.items[0].product else None,
                 updated_txn.conversation_state,
                 detected_lang,
             )
+            prefix = {
+                "hindi": "Theek hai, badlav kar diya.",
+                "bengali": "ঠিক আছে, সংশোধন করা হলো।",
+                "assamese": "ঠিক আছে, শুধৰণি কৰা হ'ল।",
+                "english": "Sure, updated.",
+            }.get(normalize_lang(detected_lang), "Theek hai, badlav kar diya.")
             return {
                 "transcript": transcript,
                 "language": detected_lang,
                 "intent": "correct",
-                "status": "awaiting_confirmation",
-                "prompt_message": f"Theek hai, badlav kar diya. {new_prompt}",
+                "status": "needs_clarification" if next_state else "awaiting_confirmation",
+                "conversation_state": updated_txn.conversation_state,
+                "prompt_message": f"{prefix} {new_prompt}",
                 "transaction": serialize_transaction(updated_txn),
                 "ai_configured": bool(get_settings().groq_api_key),
             }
@@ -787,9 +1224,9 @@ async def handle_conversational_turn(
                 pending_txn.supplier.name if pending_txn.supplier else None,
                 pending_txn.category,
                 pending_txn.payment_method,
-                None,
-                None,
-                None,
+                pending_txn.items[0].product.name if pending_txn.items and pending_txn.items[0].product else None,
+                pending_txn.items[0].quantity if pending_txn.items else None,
+                pending_txn.items[0].product.unit if pending_txn.items and pending_txn.items[0].product else None,
                 pending_txn.conversation_state,
                 detected_lang,
             )
@@ -798,6 +1235,7 @@ async def handle_conversational_turn(
                 "language": detected_lang,
                 "intent": "repeat",
                 "status": "awaiting_confirmation",
+                "conversation_state": pending_txn.conversation_state,
                 "prompt_message": repeat_prompt,
                 "transaction": serialize_transaction(pending_txn),
                 "ai_configured": bool(get_settings().groq_api_key),
@@ -806,13 +1244,14 @@ async def handle_conversational_turn(
         # Step 8: Ambiguous / Unknown response
         else:
             clarify_msg = build_clarification_response(
-                "Mujhe samajh nahi aaya. Haan ya nahi kahein.", detected_lang
+                None, detected_lang
             )
             return {
                 "transcript": transcript,
                 "language": detected_lang,
                 "intent": "unknown",
                 "status": "needs_clarification",
+                "conversation_state": pending_txn.conversation_state,
                 "prompt_message": clarify_msg,
                 "transaction": serialize_transaction(pending_txn),
                 "ai_configured": bool(get_settings().groq_api_key),
@@ -821,10 +1260,14 @@ async def handle_conversational_turn(
     # -------------------------------------------------------------
     # CASE B: New Transaction Turn
     # -------------------------------------------------------------
+    known_customers = list(db.scalars(select(Customer.name).where(Customer.shop_id == shop.id)))
+    known_products = list(db.scalars(select(Product.name).where(Product.shop_id == shop.id)))
+    ctx = {"customers": known_customers, "products": known_products}
+
     proposal: ExtractedProposal
     if get_settings().groq_api_key:
         try:
-            proposal = await groq_service.extract(transcript, detected_lang)
+            proposal = await groq_service.extract(transcript, detected_lang, context=ctx)
         except Exception:
             proposal = fallback_extract_proposal(transcript, detected_lang)
     else:
@@ -845,33 +1288,57 @@ async def handle_conversational_turn(
             "ai_configured": bool(get_settings().groq_api_key),
         }
 
-    # Customer Matching
+    # Customer Matching with script translation and clean names
     customer_id = None
     customer_name = proposal.customer_name
+    is_new_customer = False
     if proposal.customer_name:
-        clean_name = re.sub(r"\b(ji|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)\b", "", proposal.customer_name, flags=re.IGNORECASE).strip()
-        search_term = clean_name if clean_name else proposal.customer_name
-        matches = list(
-            db.scalars(
-                select(Customer).where(
-                    Customer.shop_id == shop.id,
-                    (Customer.name.ilike(f"%{proposal.customer_name}%")) | (Customer.name.ilike(f"%{search_term}%"))
-                )
-            )
-        )
-        if len(matches) == 1:
-            customer_id = matches[0].id
-            customer_name = matches[0].name
-        elif len(matches) > 1:
-            proposal.clarification_needed = True
-            names_found = " ya ".join(m.name for m in matches[:2])
-            proposal.clarification_question = f"Ek se zyada grahak mile. Kaunse grahak: {names_found}?"
+        script_name_map = {
+            "ৰাজেশ": "Rajesh", "রাজেশ": "Rajesh",
+            "ৰমেশ": "Ramesh", "রমেশ": "Ramesh",
+            "ৰাহিম": "Rahim", "রহিম": "Rahim",
+            "সুৰেশ": "Suresh", "সুরেশ": "Suresh",
+            "অনিতা": "Anita",
+            "প্ৰিয়া": "Priya", "প্রিয়া": "Priya",
+            "সুনীতা": "Sunita", "সুনিতা": "Sunita",
+            "বিক্ৰম": "Vikram", "বিক্রম": "Vikram",
+            "মনোজ": "Manoj",
+            "দীপক": "Deepak",
+            "অমিত": "Amit",
+        }
+        c_raw = proposal.customer_name.strip()
+        norm_name = script_name_map.get(c_raw, c_raw)
+        # Match against existing shop customers using exact match or first-name match
+        clean_name = re.sub(r"\b(ji|sahab|saab|bhai|bhaiya|da|didi|uncle|chachu)\b", "", norm_name, flags=re.IGNORECASE).strip()
+        search_term = clean_name if clean_name else norm_name
+
+        existing_customers = list(db.scalars(select(Customer).where(Customer.shop_id == shop.id)))
+        matched_cust = None
+
+        # 1. Exact match (case-insensitive)
+        for ec in existing_customers:
+            if ec.name.strip().lower() == norm_name.lower() or ec.name.strip().lower() == search_term.lower():
+                matched_cust = ec
+                break
+
+        # 2. First name match (e.g., "Rajesh" matches "Rajesh Kumar")
+        if not matched_cust and search_term:
+            for ec in existing_customers:
+                ec_first = ec.name.strip().split()[0].lower()
+                st_first = search_term.lower().split()[0]
+                if ec_first == st_first:
+                    matched_cust = ec
+                    break
+
+        if matched_cust:
+            customer_id = matched_cust.id
+            customer_name = matched_cust.name
         else:
-            # Customer name spoken but not registered yet
-            new_cust = Customer(shop_id=shop.id, name=proposal.customer_name)
-            db.add(new_cust); db.commit(); db.refresh(new_cust)
-            customer_id = new_cust.id
-            customer_name = new_cust.name
+            # Genuinely new customer: Do NOT immediately create in DB; ask shopkeeper first!
+            # Store the new customer name candidate in customer_name and set flag
+            customer_id = None
+            customer_name = search_term or norm_name
+            is_new_customer = True
 
     # Supplier Matching
     supplier_id = None
@@ -898,17 +1365,31 @@ async def handle_conversational_turn(
     matched_prod_name = None
     matched_unit = None
     if proposal.product_name:
+        prod_script_map = {
+            "চাউল": "Rice", "চাল": "Rice", "chawal": "Rice", "rice": "Rice",
+            "চেনি": "Sugar", "চিনি": "Sugar", "cheeni": "Sugar", "sugar": "Sugar",
+            "ডাল": "Dal", "dal": "Dal",
+            "তেল": "Oil", "tel": "Oil", "oil": "Oil",
+            "চা": "Tea", "chai": "Tea", "tea": "Tea",
+            "গাখীৰ": "Milk", "দুধ": "Milk", "doodh": "Milk", "milk": "Milk",
+            "নিমখ": "Salt", "লবণ": "Salt", "namak": "Salt", "salt": "Salt",
+            "আটা": "Atta", "atta": "Atta", "flour": "Atta",
+            "চাবোন": "Soap", "সাবান": "Soap", "sabun": "Soap", "soap": "Soap",
+        }
+        p_raw = proposal.product_name.strip().lower()
+        canonical_prod = prod_script_map.get(p_raw, proposal.product_name)
         prods = list(
             db.scalars(
                 select(Product).where(
-                    Product.shop_id == shop.id, Product.name.ilike(f"%{proposal.product_name}%")
+                    Product.shop_id == shop.id,
+                    (Product.name.ilike(f"%{proposal.product_name}%")) | (Product.name.ilike(f"%{canonical_prod}%"))
                 )
             )
         )
         if len(prods) >= 1:
             prod_obj = prods[0]
             matched_prod_name = prod_obj.name
-            matched_unit = prod_obj.unit
+            matched_unit = proposal.unit or prod_obj.unit
             items = [
                 {
                     "product_id": prod_obj.id,
@@ -920,7 +1401,6 @@ async def handle_conversational_turn(
                 }
             ]
         elif proposal.type == TransactionType.purchase:
-            # Stock addition of a new product
             new_prod = Product(
                 shop_id=shop.id,
                 name=proposal.product_name,
@@ -939,13 +1419,44 @@ async def handle_conversational_turn(
             ]
 
     # State Determination:
-    # 1. Sale with missing payment method
     conversation_state = "awaiting_confirmation"
-    if proposal.type == TransactionType.sale and not proposal.payment_method:
-        conversation_state = "awaiting_payment_method"
-    # 2. Stock addition with missing cost
+    clarification_needed = False
+    clarification_question = None
+
+    if proposal.type == TransactionType.sale:
+        if not proposal.amount:
+            conversation_state = "awaiting_amount"
+            clarification_needed = True
+            clarification_question = build_confirmation_question(
+                proposal.type, None, customer_name, None, None, None, matched_prod_name, proposal.quantity, matched_unit, "awaiting_amount", detected_lang
+            )
+        elif not proposal.payment_method:
+            conversation_state = "awaiting_payment_method"
+            clarification_needed = True
+            clarification_question = build_confirmation_question(
+                proposal.type, proposal.amount, customer_name, None, None, None, matched_prod_name, proposal.quantity, matched_unit, "awaiting_payment_method", detected_lang
+            )
+        elif proposal.payment_method == "credit" and not customer_name:
+            conversation_state = "awaiting_customer"
+            clarification_needed = True
+            clarification_question = build_confirmation_question(
+                proposal.type, proposal.amount, None, None, None, "credit", matched_prod_name, proposal.quantity, matched_unit, "awaiting_customer", detected_lang
+            )
     elif proposal.type == TransactionType.purchase and not proposal.amount:
         conversation_state = "awaiting_purchase_cost"
+        clarification_needed = True
+        clarification_question = build_confirmation_question(
+            proposal.type, None, None, supplier_name, None, None, matched_prod_name, proposal.quantity, matched_unit, "awaiting_purchase_cost", detected_lang
+        )
+    elif proposal.type in (TransactionType.payment, TransactionType.expense) and not proposal.amount:
+        conversation_state = "awaiting_amount"
+        clarification_needed = True
+        clarification_question = build_confirmation_question(
+            proposal.type, None, customer_name, supplier_name, proposal.category, None, None, None, None, "awaiting_amount", detected_lang
+        )
+
+    # If new customer candidate, store tag in category if category is empty
+    stored_category = f"new_cust:{customer_name}" if (is_new_customer and customer_name and not proposal.category) else proposal.category
 
     # Create pending transaction
     new_txn = create_transaction(
@@ -958,17 +1469,29 @@ async def handle_conversational_turn(
             customer_id=customer_id,
             supplier_id=supplier_id,
             session_id=session_id,
-            category=proposal.category,
+            category=stored_category,
             language=detected_lang,
             transcript_excerpt=transcript,
-            clarification_needed=proposal.clarification_needed,
+            clarification_needed=clarification_needed,
             conversation_state=conversation_state,
             items=items,
         ),
     )
 
-    if proposal.clarification_needed:
-        question = build_clarification_response(proposal.clarification_question, detected_lang)
+    if clarification_needed:
+        question = clarification_question or build_confirmation_question(
+            proposal.type,
+            proposal.amount,
+            customer_name,
+            supplier_name,
+            proposal.category,
+            proposal.payment_method,
+            matched_prod_name,
+            proposal.quantity,
+            matched_unit,
+            conversation_state,
+            detected_lang,
+        )
         status = "needs_clarification"
     else:
         question = build_confirmation_question(

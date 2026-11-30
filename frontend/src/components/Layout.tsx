@@ -1,6 +1,7 @@
-import { BarChart3, BookOpen, Boxes, Home, Mic, MicOff, ReceiptText, Settings, Volume2 } from 'lucide-react'
-import { NavLink, Outlet } from 'react-router-dom'
+import { BarChart3, BookOpen, Boxes, Home, Mic, MicOff, ReceiptText, Settings, User, Volume2 } from 'lucide-react'
+import { Link, NavLink, Outlet } from 'react-router-dom'
 import { useShopSession } from '../context/ShopSessionContext'
+import { Logo } from './Logo'
 
 const links = [
   { to: '/', label: 'Home', icon: Home },
@@ -18,16 +19,10 @@ export function Layout() {
   return (
     <div className="min-h-screen bg-stone-50 text-slate-900">
       <header className="sticky top-0 z-20 border-b border-emerald-100 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-3">
-            <div className="grid h-10 w-10 place-items-center rounded-xl bg-emerald-600 font-bold text-white shadow-sm">
-              हि
-            </div>
-            <div>
-              <p className="font-bold leading-none">HisabVani</p>
-              <p className="mt-1 text-xs text-slate-500">Awaaz se aasan hisaab</p>
-            </div>
-          </div>
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-2.5">
+          <Link to="/" className="hover:opacity-95 transition">
+            <Logo size="md" variant="full" />
+          </Link>
 
           {/* Voice Session Status Bar in Header */}
           <div className="flex items-center gap-3">
@@ -76,6 +71,15 @@ export function Layout() {
                 </>
               )}
             </button>
+
+            <Link
+              to="/login"
+              className="flex items-center gap-1.5 rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-100 transition shadow-xs"
+              title="Switch Shopkeeper Profile / Dukaan Chunav"
+            >
+              <User size={14} className="text-teal-600" />
+              <span className="hidden sm:inline">Profile</span>
+            </Link>
           </div>
         </div>
       </header>

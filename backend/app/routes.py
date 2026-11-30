@@ -100,8 +100,8 @@ def dashboard(db: Session = Depends(get_db), current=Depends(shop)):
         "today_net_profit": report.get("net_profit", 0),
         "outstanding_credit": sum((x["outstanding_balance"] for x in report["outstanding_customers"]), start=0),
         "supplier_payable": supp_payable,
-        "cash_received": report.get("cash_sales", 0),
-        "upi_received": report.get("upi_sales", 0),
+        "cash_received": report.get("cash_received", 0),
+        "upi_received": report.get("upi_received", 0),
         "confirmed_count": report["confirmed_transaction_count"],
         "pending_count": report["pending_transaction_count"],
         "recent_transactions": [out(t) for t in recent],
@@ -192,7 +192,7 @@ def ledger(customer_id: int, db: Session = Depends(get_db), current=Depends(shop
 def suppliers(q: str | None = None, db: Session = Depends(get_db), current=Depends(shop)):
     query = select(Supplier).where(Supplier.shop_id == current.id)
     if q: query = query.where(Supplier.name.ilike(f"%{q}%"))
-    return [{**SupplierOut.model_validate(s).model_dump(), "outstanding_payable": supplier_balance(db, s.id)} for s in db.scalars(query.order_by(Supplier.name))]
+    return [{**SupplierOut.model_validate(s).model_dump(), "payable_balance": supplier_balance(db, s.id)} for s in db.scalars(query.order_by(Supplier.name))]
 
 @router.post("/suppliers", response_model=SupplierOut, status_code=201)
 def add_supplier(data: SupplierInput, db: Session = Depends(get_db), current=Depends(shop)):
@@ -200,13 +200,13 @@ def add_supplier(data: SupplierInput, db: Session = Depends(get_db), current=Dep
     db.add(supp)
     db.commit()
     db.refresh(supp)
-    return {**SupplierOut.model_validate(supp).model_dump(), "outstanding_payable": 0}
+    return {**SupplierOut.model_validate(supp).model_dump(), "payable_balance": 0}
 
 @router.get("/suppliers/{supplier_id}", response_model=SupplierOut)
 def get_supplier(supplier_id: int, db: Session = Depends(get_db), current=Depends(shop)):
     item = db.scalar(select(Supplier).where(Supplier.id == supplier_id, Supplier.shop_id == current.id))
     if not item: raise HTTPException(404, "Supplier not found")
-    return {**SupplierOut.model_validate(item).model_dump(), "outstanding_payable": supplier_balance(db, item.id)}
+    return {**SupplierOut.model_validate(item).model_dump(), "payable_balance": supplier_balance(db, item.id)}
 
 @router.patch("/suppliers/{supplier_id}", response_model=SupplierOut)
 def edit_supplier(supplier_id: int, data: SupplierInput, db: Session = Depends(get_db), current=Depends(shop)):
@@ -216,7 +216,7 @@ def edit_supplier(supplier_id: int, data: SupplierInput, db: Session = Depends(g
     item.phone = data.phone
     if data.contact_info: item.contact_info = data.contact_info
     db.commit()
-    return {**SupplierOut.model_validate(item).model_dump(), "outstanding_payable": supplier_balance(db, item.id)}
+    return {**SupplierOut.model_validate(item).model_dump(), "payable_balance": supplier_balance(db, item.id)}
 
 @router.get("/suppliers/{supplier_id}/ledger")
 def supplier_ledger(supplier_id: int, db: Session = Depends(get_db), current=Depends(shop)):
@@ -234,7 +234,7 @@ def supplier_ledger(supplier_id: int, db: Session = Depends(get_db), current=Dep
     credit_purchased = sum((t.amount or 0 for t in txns if t.type == TransactionType.purchase and t.payment_method == "credit"), start=0)
     payments_made = sum((t.amount or 0 for t in txns if t.type == TransactionType.payment), start=0)
     return {
-        "supplier": {**SupplierOut.model_validate(item).model_dump(), "outstanding_payable": supplier_balance(db, item.id)},
+        "supplier": {**SupplierOut.model_validate(item).model_dump(), "payable_balance": supplier_balance(db, item.id)},
         "total_purchased": total_purchased,
         "credit_purchased": credit_purchased,
         "payments_made": payments_made,
@@ -291,10 +291,11 @@ def reject(transaction_id: int, db: Session = Depends(get_db), current=Depends(s
 
 
 @router.post("/voice/transcribe")
-async def transcribe(audio: UploadFile = File(...)): return await groq_service.transcribe(audio)
+async def transcribe(audio: UploadFile = File(...), language: str | None = Form(None)): return await groq_service.transcribe(audio, language=language)
 @router.post("/voice/process")
-async def process_voice(audio: UploadFile = File(...), db: Session = Depends(get_db), current=Depends(shop)):
-    speech = await groq_service.transcribe(audio); proposal = await groq_service.extract(speech["transcript"], speech["language"])
+async def process_voice(audio: UploadFile = File(...), language: str | None = Form(None), db: Session = Depends(get_db), current=Depends(shop)):
+    target_lang = language or current.preferred_language
+    speech = await groq_service.transcribe(audio, language=target_lang); proposal = await groq_service.extract(speech["transcript"], speech["language"])
     if not proposal.is_transaction or not proposal.type: return {"transcript": speech["transcript"], "language": speech["language"], "proposal": proposal, "transaction": None}
     customer_id = None
     if proposal.customer_name:

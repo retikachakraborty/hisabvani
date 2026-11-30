@@ -62,7 +62,7 @@ export interface Supplier {
   phone: string | null
   contact_info: string | null
   created_at: string
-  outstanding_payable: number
+  payable_balance: number
   is_demo?: boolean
 }
 
@@ -109,6 +109,7 @@ export interface Report {
   upi_received?: number
   upi_sales?: number
   credit_sales: number
+  unclassified_sales?: number
   repayments: number
   confirmed_transaction_count: number
   pending_transaction_count: number
@@ -142,9 +143,11 @@ export interface AnalyticsReport {
   upi_received?: number
   bank_received?: number
   credit_sales: number
+  unclassified_sales?: number
   repayments?: number
   customer_credit_balance?: number
   supplier_payable_balance?: number
+  cost_data_incomplete?: boolean
   inventory_valuation: number
   confirmed_transaction_count?: number
   pending_transaction_count?: number

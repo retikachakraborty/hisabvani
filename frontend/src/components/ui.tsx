@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 
-export const money = (value: number | null | undefined) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(Number(value || 0))
+export const money = (value: number | string | null | undefined) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(parseFloat(String(value ?? 0)) || 0)
 export function Card({ children, className = '' }: { children: ReactNode; className?: string }) { return <section className={`rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm ${className}`}>{children}</section> }
 export function Loading() { return <div className="grid min-h-40 place-items-center text-sm text-slate-500">Loading your hisaab…</div> }
 export function ErrorBox({ message, retry }: { message: string; retry?: () => void }) { return <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{message}{retry && <button onClick={retry} className="ml-3 underline">Try again</button>}</div> }
